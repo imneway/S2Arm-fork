@@ -418,6 +418,7 @@ void nvn_snap_fps(snap_fp_cb cb) {
     if (gl_snap_fps) gl_snap_fps(cb);   // GL 出图层（egl.m）
     if (vk_snap_fps) vk_snap_fps(cb);   // Vulkan 出图层（vk_snap.inc）
 }
+#include "nvn_snap_rb.inc"   // 贴图成批读回、成批压缩（下面四处 snap_rb_on() 选它；S2A_SNAP_RB=0 走原来的逐张存法）
 void s2a_snap_progress(const char *layer) __attribute__((weak));
 #define SNAP_AT(s) do { if (s2a_snap_progress) s2a_snap_progress(s); } while (0)
 static int nvn_snap_save_body(const char *dir);
@@ -472,14 +473,14 @@ static int nvn_snap_save_body(const char *dir) {
       free(ta); if (f) ok &= fclose(f) == 0;
       MLOG("即时存档：活着的贴图对象 %u 个（表里 %u 项；对象内存已不可读 %u 个、已换成别的对象 %u 个，已从表里删）", n, tot, nfree, nstale); }
     SNAP_AT("图形 gfx_gpu");
-    { uint64_t gb = 0; int skipped = 0; snprintf(p, sizeof p, "%s/gfx_gpu.bin", dir); int ng = fr_dump_gpu(p, &gb, &skipped); ok &= ng >= 0; MLOG("即时存档：GPU 私有贴图 %d 张 %.0f MB（不存 %d 张）", ng, gb / 1048576.0, skipped); }
+    { uint64_t gb = 0; int skipped = 0; snprintf(p, sizeof p, "%s/gfx_gpu.bin", dir); int ng = snap_rb_on() ? fr_dump_gpu_rb(p, &gb, &skipped) : fr_dump_gpu(p, &gb, &skipped); ok &= ng >= 0; MLOG("即时存档：GPU 私有贴图 %d 张 %.0f MB（不存 %d 张）", ng, gb / 1048576.0, skipped); }
     SNAP_AT("图形 gfx_plain");
-    { uint64_t pb = 0; int sk = 0; snprintf(p, sizeof p, "%s/gfx_plain.bin", dir); int np = snap_dump_plain(p, &pb, &sk); ok &= np >= 0; MLOG("即时存档：只读的显卡私有普通贴图 %d 张 %.0f MB（不存 %d 张）", np, pb / 1048576.0, sk); }
+    { uint64_t pb = 0; int sk = 0; snprintf(p, sizeof p, "%s/gfx_plain.bin", dir); int np = snap_rb_on() ? snap_dump_plain_rb(p, &pb, &sk) : snap_dump_plain(p, &pb, &sk); ok &= np >= 0; MLOG("即时存档：只读的显卡私有普通贴图 %d 张 %.0f MB（不存 %d 张）", np, pb / 1048576.0, sk); }
     SNAP_AT("图形 gfx_pkg");
-    { uint64_t pb = 0; snprintf(p, sizeof p, "%s/gfx_pkg.bin", dir); int np = snap_dump_pkg(p, &pb); ok &= np >= 0; MLOG("即时存档：GPU 写过的预排布贴图 %d 张 %.0f MB", np, pb / 1048576.0);
+    { uint64_t pb = 0; snprintf(p, sizeof p, "%s/gfx_pkg.bin", dir); int np = snap_rb_on() ? snap_dump_pkg_rb(p, &pb) : snap_dump_pkg(p, &pb); ok &= np >= 0; MLOG("即时存档：GPU 写过的预排布贴图 %d 张 %.0f MB", np, pb / 1048576.0);
       if (g_snap_pkg_gone) MLOG("即时存档：预排布贴图 %d 张的显卡内容已经没了（系统在后台清掉，或上传被丢）、还没重传，不存（恢复后第一次取用从客体内存上传）", g_snap_pkg_gone); }
     SNAP_AT("图形 gfx_alias");
-    { snprintf(p, sizeof p, "%s/gfx_alias.bin", dir); ok &= snap_alias_save(p) == 0; }
+    { snprintf(p, sizeof p, "%s/gfx_alias.bin", dir); ok &= (snap_rb_on() ? snap_alias_save_rb(p) : snap_alias_save(p)) == 0; }
     { const char *t = getenv("DM_TEST_SNAP_READ_LOST"); if (t && atoi(t)) fr_read_lost("测试开关 DM_TEST_SNAP_READ_LOST"); }
     if (g_fr_read_lost) { MLOG("【红】 即时存档：读回显卡内容没读成（%d 次），这份不算存成，上一份原样保留", g_fr_read_lost); ok = 0; }
     SNAP_AT("图形 gfx_mtl");
