@@ -13820,6 +13820,34 @@ static NSMutableSet<NSString *> *g_warm_fb_ok;   // keys found current in the fa
 static os_unfair_lock g_warm_fb_lk = OS_UNFAIR_LOCK_INIT;
 static int warm_fb_ok_has(NSString *key) { os_unfair_lock_lock(&g_warm_fb_lk); int r = [g_warm_fb_ok containsObject:key]; os_unfair_lock_unlock(&g_warm_fb_lk); return r; }
 static void warm_fb_ok_add(NSString *key) { os_unfair_lock_lock(&g_warm_fb_lk); if (!g_warm_fb_ok) g_warm_fb_ok = [NSMutableSet set]; [g_warm_fb_ok addObject:key]; os_unfair_lock_unlock(&g_warm_fb_lk); }
+static _Atomic uint64_t g_warm_fb_calls, g_warm_fb_ns;   // warm_stale 里读兜底文件（fb_loadable / fb_retranslatable）的次数与用时：warm_start 的「预热启动拆账」行报
+// 解析清单之前，把兜底目录里的 <键>.json 多核过一遍：fb_loadable 判是当前翻译器译的记进 g_warm_fb_ok；不是当前的、但文件读得到（access R_OK，即 fb_retranslatable
+//   看的那一条）记进 g_warm_fb_seen。warm_stale 据此少读文件（warm_fb_state 一把锁里同时看两个集合）：在 g_warm_fb_ok 里 → 不读；在 g_warm_fb_seen 里（先过时判过、读得到、
+//   不是当前翻译器的）→ 不再读一遍；fb_retranslatable 要看的 <16 位键>_b.json 在两个集合之一里 → 不再 access。目录里没有的、读不到的键照旧当场读。
+//   iPad Pro 11 M4、创の軌跡：清单里 4578 个键不在着色器映射表里（其中旧翻译器译的 2697 个、目录里没有的 816 个），warm_stale 一条线程上逐个读 + 解析 json
+//   共 1.63 秒（每个 0.36 毫秒），占了预热启动 1.73 秒的绝大部分；Mac 同样 4578 次只要 0.029 秒。判定仍是 fb_loadable / access 本身，只是提前、并行做。
+//   g_warm_fb_seen 只在 warm_start 自己那一次解析期间有（解析完 warm_fb_seen_drop 清掉）：文件之后可能被后台重译成当前翻译器的，留着就成了过期的「不是当前」；
+//   之后的解析（云端种子后到）照旧逐个读。先记 g_warm_fb_ok、再公布 g_warm_fb_seen，查的一方一把锁里看两个：查到「见过」时当前的必已都在 g_warm_fb_ok 里。
+//   S2A_WARM_FB_PAR=0 关掉（回到逐个读）。files / ok：看了几个 json、其中当前翻译器的几个
+static NSSet<NSString *> *g_warm_fb_seen;   // g_warm_fb_lk
+static int warm_fb_state(NSString *key) {   // 1 = 在 g_warm_fb_ok 里；2 = 只在 g_warm_fb_seen 里；0 = 都不在
+    os_unfair_lock_lock(&g_warm_fb_lk); int r = [g_warm_fb_ok containsObject:key] ? 1 : [g_warm_fb_seen containsObject:key] ? 2 : 0; os_unfair_lock_unlock(&g_warm_fb_lk); return r; }
+static void warm_fb_seen_drop(void) { os_unfair_lock_lock(&g_warm_fb_lk); g_warm_fb_seen = nil; os_unfair_lock_unlock(&g_warm_fb_lk); }
+static void warm_fb_prefill(long *files, long *ok) {
+    *files = *ok = 0;
+    const char *off = getenv("S2A_WARM_FB_PAR"); if (off && *off == '0') return;
+    const char *fb = getenv("DM_MSL_FALLBACK"); if (!fb || !*fb) return;
+    NSMutableArray<NSString *> *keys = [NSMutableArray array];
+    for (NSString *nm in [NSFileManager.defaultManager contentsOfDirectoryAtPath:@(fb) error:nil] ?: @[]) if ([nm hasSuffix:@".json"]) [keys addObject:[nm substringToIndex:nm.length - 5]];
+    size_t n = keys.count; if (!n) return;
+    uint8_t *hit = calloc(n, 1); if (!hit) return;   // 1 = 当前翻译器的；2 = 不是当前的、读得到；0 = 读不到（不记，照旧当场读）
+    dispatch_apply(n, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^(size_t i) { @autoreleasepool {
+        hit[i] = fb_loadable(keys[i]) ? 1 : !access([NSString stringWithFormat:@"%s/%@.json", fb, keys[i]].fileSystemRepresentation, R_OK) ? 2 : 0; } });
+    NSMutableSet<NSString *> *seen = [NSMutableSet set];
+    for (size_t i = 0; i < n; i++) { if (hit[i] == 1) { warm_fb_ok_add(keys[i]); (*ok)++; } else if (hit[i] == 2) [seen addObject:keys[i]]; }
+    free(hit); *files = (long)n;
+    os_unfair_lock_lock(&g_warm_fb_lk); g_warm_fb_seen = seen; os_unfair_lock_unlock(&g_warm_fb_lk);
+}
 static int warm_stale(NSString *key, NSMutableSet<NSString *> *stale) {
     // library names are <map key>_b; a geometry-emulation stage's are <map key>_bgv / _bg<i> (lp_kind_of): their map key is the same 16 digits. 11-05 Switch Sports: only _b was stripped,
     //   so the menu transitions' geometry pipelines (pso_user.tsv R rows with a _bgv vertex key) counted as "another game version" and were built on the submit thread every run
@@ -13828,12 +13856,18 @@ static int warm_stale(NSString *key, NSMutableSet<NSString *> *stale) {
     // S2Arm 11-06: a library this device translated before (DM_MSL_FALLBACK, same chain and translator: fb_loadable) is this game's, not another version's. pso_user.tsv lists the pipelines
     //   built with it; dropping them left the library and its pipelines to the submit thread at their first draw in every run (DRAGON BALL Sparking! ZERO, 测试设备1: all 25 libraries loaded
     //   from the fallback directory in a run were outside the package's map, and the prewarm counted 429 stale keys)
-    if (warm_fb_ok_has(key)) return 0;
+    int fst = warm_fb_state(key);   // 一把锁里同时看「当前的」和「先过兜底目录时见过、不是当前的」（warm_fb_prefill）
+    if (fst == 1) return 0;
     if (![stale containsObject:key]) {
-        if (fb_loadable(key)) { warm_fb_ok_add(key); return 0; }
+        // 读兜底文件计次计时；先过时见过、不是当前翻译器的（fst == 2）不再读一遍
+        uint64_t fb0 = bp_now(); int fbl = 0;
+        if (fst != 2) { fbl = fb_loadable(key); atomic_fetch_add(&g_warm_fb_ns, bp_now() - fb0); atomic_fetch_add(&g_warm_fb_calls, 1); }
+        if (fbl) { warm_fb_ok_add(key); return 0; }
         // S2Arm D-NJC8 (#2158): translated on this device by an older translator (S2Arm updated since): this game's, not another version's. The prewarm task retranslates it (warm_shader →
         //   dm_shader_refresh) and builds as usual; dropping them made the first run after every update compile each one on the submit thread (616 in a run, 14 stalls of 0.3-2.6 s)
-        if (fb_retranslatable(mk)) { warm_fb_ok_add(key); atomic_fetch_add(&g_warm_rf_cand, 1); return 0; }
+        // <mk>_b 在两个集合之一里（它的 json 读得到）的不再 access
+        fb0 = bp_now(); int fbr = (mk.length == 16 && warm_fb_state([mk stringByAppendingString:@"_b"])) || fb_retranslatable(mk); atomic_fetch_add(&g_warm_fb_ns, bp_now() - fb0);
+        if (fbr) { warm_fb_ok_add(key); atomic_fetch_add(&g_warm_rf_cand, 1); return 0; }
         [stale addObject:key]; g_warm_skip_stale++;
     }
     return 1;
@@ -14550,20 +14584,29 @@ static void warm_announce(void) {
 static void mtk_emu_prebuild(void);   // nvn_geometry.inc：宿主自跑任务 / 网格阶段的库按上一局清单开局后台先编
 static void warm_start(void) {
     if (g_warm_started++) return;
+    uint64_t ws0 = bp_now();   // 预热启动各步计时，下面 prepare_on() 那一支报「预热启动拆账」
     mtk_emu_prebuild();
     // 混合管线的随包首查预热（nvn_hybrid.inc hybrid_pkg_warm）：进程里第一次从 Metal 4 归档查中有一次性初始化，开局在后台付掉，不落在提交线程的第一次首遇上
     if (@available(macOS 26.0, iOS 26.0, *)) if (hybrid_on()) dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{ @autoreleasepool { if (@available(macOS 26.0, iOS 26.0, *)) hybrid_pkg_warm(); } });
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{ pso_user_seen_load(); });   // the record's dedupe set, off the submit thread (pso_user_seen_load)
     { NSString *cloud = cloud_seed_path(); if (cloud && [NSFileManager.defaultManager fileExistsAtPath:cloud]) dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{ @autoreleasepool { cloud_od_load(cloud); } }); }
+    uint64_t ws1 = bp_now();
     NSArray<NSString *> *paths = warm_paths(1);
     if (!paths) return;
     if (!g_warm_items) g_warm_items = [NSMutableArray array];
     g_warm_t0 = bp_now(); atomic_store(&g_wp_t0, g_warm_t0);
     atomic_store(&g_warm_running, 1);
     if (prepare_on()) {
-        long lines = 0; NSArray<WarmTask *> *tasks = warm_parse(paths, &lines); warm_urgent_index(tasks);
-        if (!lines) { MLOG("pipeline prepare: the prewarm lists hold nothing to build"); warm_finish(); }
-        else if (warm_prepare(tasks, lines)) warm_finish();
+        long pf_files = 0, pf_ok = 0; uint64_t wsp = bp_now(); warm_fb_prefill(&pf_files, &pf_ok);
+        uint64_t ws2 = bp_now(), fbc0 = atomic_load(&g_warm_fb_calls), fbn0 = atomic_load(&g_warm_fb_ns);
+        long lines = 0; NSArray<WarmTask *> *tasks = warm_parse(paths, &lines); warm_fb_seen_drop(); uint64_t ws3 = bp_now(); warm_urgent_index(tasks); uint64_t ws4 = bp_now();
+        int fin = 0;
+        if (!lines) { MLOG("pipeline prepare: the prewarm lists hold nothing to build"); fin = 1; }
+        else fin = warm_prepare(tasks, lines);
+        // 「读兜底文件」算在「解析清单」里；云端种子同时在另一条线程上解析时它的那几次也会计进来
+        MLOG("预热启动拆账：任务 / 网格库预编 %.3f、其余开头 + 找清单 %.3f、多核先过兜底目录 %.3f（%ld 个 json、当前翻译器的 %ld 个）、解析清单 %.3f（%ld 行、%lu 个任务；其中读兜底文件 %llu 次 %.3f）、插队索引 %.3f、准备 %.3f（秒）",
+             (ws1 - ws0) / 1e9, (wsp - ws1) / 1e9, (ws2 - wsp) / 1e9, pf_files, pf_ok, (ws3 - ws2) / 1e9, lines, (unsigned long)tasks.count, (unsigned long long)(atomic_load(&g_warm_fb_calls) - fbc0), (atomic_load(&g_warm_fb_ns) - fbn0) / 1e9, (ws4 - ws3) / 1e9, (bp_now() - ws4) / 1e9);
+        if (fin) warm_finish();
         return;
     }
     // warm_bg: DM_PSO_BG_THREADS workers (default 2) at WARM_BG_QOS while the game plays: first uses (pso_pend, user-initiated) go ahead of them at the compiler service, and two

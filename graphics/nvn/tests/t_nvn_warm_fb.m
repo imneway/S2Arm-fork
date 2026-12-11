@@ -12,6 +12,7 @@
 //      用补料按本机翻译器重译（dsh_miss.inc dm_shader_refresh）再载：⑥ 重译出同样源码 → 载出、json 指纹换成本机的、计「源码没变」1；
 //      ⑦ 重译出不同源码 → 载出、计「变了」1；⑧ 没有补料 → 不载、翻译器不被调、计「做不了·没有客体输入」1
 //   ⑫ D-PTC8：多条线程同时解析含兜底键的清单不崩、任务数与集合键数都对（详见 ⑫ 处）
+//   ⑬ 解析清单前多核先过一遍兜底目录（warm_fb_prefill）：判定与逐个读相同、读兜底文件次数降下来；⑬b「见过」解析完就清；⑬c 与另一条线程的解析同时跑（详见 ⑬ 处）
 //   ⑨–⑪ #2158 B（真机那 1 支）：只写层的几何着色器设计上只有 <键>_b.json（带 gs_slice）、没有 .metal：⑨ 旧指纹的 gs json + 几何补料 → 重译成功、计「没变」1
 //      （按 gs_slice 前后比）、之后 dm_shader_reuse 认得它（跨局复用不重编）；⑩ 重译出不同的 gs_slice → 计「变了」1；
 //      ⑪ 做不了按原因分开计：补料是顶点的、json 说几何 → 计「补料核不过」1、不计「没有客体输入」
@@ -180,6 +181,70 @@ int main(void) { @autoreleasepool {
         VERIFY(rb == 0 && retrans_calls == calls && r1[3] - r0[3] == 1 && r1[2] == r0[2], "⑪ GB 补料阶段对不上：返回 %d、翻译器调用 +%d、计 补料核不过 +%llu / 没有客体输入 +%llu（期望 0 / +0 / +1 / +0）",
                rb, retrans_calls - calls, (unsigned long long)(r1[3] - r0[3]), (unsigned long long)(r1[2] - r0[2]));
     }
+
+    // ⑬ 解析清单前多核先过一遍兜底目录（warm_fb_prefill）。新开一个兜底目录，里面：当前翻译器译的 40 个键、旧翻译器译的 3 个、内容不是 json 的 1 个、
+    //   只有 .metal 没有 .json 的 1 个、json 权限 000 读不到的 1 个（当前翻译器的内容；root 跑时不建这一个）。清单：那 40 + 3 + 1 + 1 个，再加 1 个目录里根本没有的键，共 46 行。
+    //   期望（手推）：先过：看了 45 个 json（40 + 3 + 1 + 1），其中当前翻译器的 40 个，g_warm_fb_ok 里正好这 40 个；之后解析：任务 44 个（当前的 40；旧翻译器的 3 和坏 json 的 1
+    //   目录里有读得到的 <键>_b.json、按 D-NJC8 留着由预热任务重译，「留着重译」计数 +4；读不到的 1 个、没有的 1 个丢掉），warm_stale 读兜底文件（fb_loadable）只剩 2 次（读不到的 + 没有的）。
+    //   关掉（S2A_WARM_FB_PAR=0）：看 0 个、记 0 个，解析照旧逐个读 46 次，任务同样 44 个、「留着重译」同样 +4。
+    //   负对照：先过时不判定、全记成当前的 → 记进 45（期望 40）、「留着重译」+0；全记成不是当前的 → 记进 0、「留着重译」+44；warm_stale 不看「见过」→ 读兜底文件 6 次（期望 2）；
+    //   「见过」不查读不读得到（列到名字就记）→ 读不到的那 1 个被留下：任务 45（期望 44）
+    { NSString *fb0 = fallback, *fb2 = [root stringByAppendingPathComponent:@"fb2"]; [NSFileManager.defaultManager createDirectoryAtPath:fb2 withIntermediateDirectories:YES attributes:nil error:nil];
+      fallback = fb2; setenv("DM_MSL_FALLBACK", fb2.fileSystemRepresentation, 1);
+      NSMutableString *ml = [NSMutableString string]; NSMutableSet<NSString *> *want = [NSMutableSet set];
+      for (int i = 0; i < 40; i++) { NSString *kk = [NSString stringWithFormat:@"d%015x_b", i]; fixture(kk, @"0123456789abcdef"); [ml appendFormat:@"S\t%@\t0\n", kk]; [want addObject:kk]; }
+      for (int i = 0; i < 3; i++) { NSString *kk = [NSString stringWithFormat:@"e%015x_b", i]; fixture(kk, @"fedcba9876543210"); [ml appendFormat:@"S\t%@\t0\n", kk]; }
+      REQUIRE([@"not json" writeToFile:[fb2 stringByAppendingPathComponent:@"f000000000000000_b.json"] atomically:YES encoding:NSUTF8StringEncoding error:nil]);
+      REQUIRE([vertex_source writeToFile:[fb2 stringByAppendingPathComponent:@"f000000000000001_b.metal"] atomically:YES encoding:NSUTF8StringEncoding error:nil]);
+      int nr = geteuid() != 0;   // 读不到的那一个（root 什么都读得到，不建）
+      if (nr) { fixture(@"f000000000000003_b", @"0123456789abcdef"); REQUIRE(!chmod([fb2 stringByAppendingPathComponent:@"f000000000000003_b.json"].fileSystemRepresentation, 0)); [ml appendString:@"S\tf000000000000003_b\t0\n"]; }
+      [ml appendString:@"S\tf000000000000000_b\t0\nS\tf000000000000002_b\t0\n"];
+      NSString *pm = [root stringByAppendingPathComponent:@"pso_prefill_list.tsv"]; REQUIRE([ml writeToFile:pm atomically:YES encoding:NSUTF8StringEncoding error:nil]);
+      for (int par = 1; par >= 0; par--) {
+          setenv("S2A_WARM_FB_PAR", par ? "1" : "0", 1);
+          os_unfair_lock_lock(&g_warm_fb_lk); g_warm_fb_ok = nil; g_warm_fb_seen = nil; os_unfair_lock_unlock(&g_warm_fb_lk);
+          long files = -1, ok = -1; warm_fb_prefill(&files, &ok);
+          os_unfair_lock_lock(&g_warm_fb_lk); int same = par ? [g_warm_fb_ok isEqualToSet:want] : g_warm_fb_ok.count == 0; long seen = (long)g_warm_fb_seen.count; os_unfair_lock_unlock(&g_warm_fb_lk);
+          uint64_t c0 = atomic_load(&g_warm_fb_calls), rf0 = atomic_load(&g_warm_rf_cand); long ln = 0; NSArray<WarmTask *> *ts = warm_parse(@[pm], &ln);
+          long calls = (long)(atomic_load(&g_warm_fb_calls) - c0), rf = (long)(atomic_load(&g_warm_rf_cand) - rf0);
+          if (par) VERIFY(files == 44 + nr && ok == 40 && same && seen == 4 && ts.count == 44 && ln == 44 && calls == 1 + nr && rf == 4,
+                          "⑬ 先过兜底目录：看了 %ld 个 json、当前翻译器的 %ld 个、集合正好是那 40 个 %d、见过而不是当前的 %ld 个；解析得任务 %lu 个、读兜底文件 %ld 次、留着重译 +%ld（期望 %d / 40 / 1 / 4 / 44 / %d / +4）", files, ok, same, seen, (unsigned long)ts.count, calls, rf, 44 + nr, 1 + nr);
+          else VERIFY(files == 0 && ok == 0 && same && seen == 0 && ts.count == 44 && ln == 44 && calls == 45 + nr && rf == 4,
+                      "⑬ 关掉（S2A_WARM_FB_PAR=0）：看了 %ld 个、记进 %ld 个、集合为空 %d、见过 %ld 个；解析得任务 %lu 个、读兜底文件 %ld 次、留着重译 +%ld（期望 0 / 0 / 1 / 0 / 44 / %d / +4）", files, ok, same, seen, (unsigned long)ts.count, calls, rf, 45 + nr);
+      }
+      // ⑬b 「见过」只管 warm_start 自己那一次解析：清掉之后，先过时判成旧翻译器的文件被换成当前翻译器的，再解析要现读到（期望：读兜底文件 +1、不计「留着重译」）。
+      //   负对照：warm_fb_seen_drop 不清 → 读 0 次、留着重译 +1
+      { os_unfair_lock_lock(&g_warm_fb_lk); g_warm_fb_ok = nil; g_warm_fb_seen = nil; os_unfair_lock_unlock(&g_warm_fb_lk);
+        setenv("S2A_WARM_FB_PAR", "1", 1); long files = 0, ok = 0; warm_fb_prefill(&files, &ok); int st0 = warm_fb_state(@"e000000000000000_b"); warm_fb_seen_drop(); int st1 = warm_fb_state(@"e000000000000000_b");
+        fixture(@"e000000000000000_b", @"0123456789abcdef");
+        NSString *p1 = [root stringByAppendingPathComponent:@"pso_prefill_one.tsv"]; REQUIRE([@"S\te000000000000000_b\t0\n" writeToFile:p1 atomically:YES encoding:NSUTF8StringEncoding error:nil]);
+        uint64_t c0 = atomic_load(&g_warm_fb_calls), rf0 = atomic_load(&g_warm_rf_cand); long ln = 0; NSArray<WarmTask *> *ts = warm_parse(@[p1], &ln);
+        VERIFY(st0 == 2 && st1 == 0 && ts.count == 1 && atomic_load(&g_warm_fb_calls) - c0 == 1 && atomic_load(&g_warm_rf_cand) - rf0 == 0,
+               "⑬b 清掉「见过」后文件换成当前翻译器的：清前状态 %d、清后 %d、任务 %lu 个、读兜底文件 +%llu、留着重译 +%llu（期望 2 / 0 / 1 / +1 / +0）", st0, st1, (unsigned long)ts.count,
+               (unsigned long long)(atomic_load(&g_warm_fb_calls) - c0), (unsigned long long)(atomic_load(&g_warm_rf_cand) - rf0)); }
+      // ⑬c 先过与另一条线程上的解析同时跑（云端种子那一路）：200 个当前翻译器译的键，名字不带 _b / 几何后缀（没有可退的 <16 位键>_b.json），一旦被当成「见过、不是当前的」就会被丢掉。
+      //   期望：40 轮、每轮 3 条线程解析 + 1 条线程先过，每次解析都得 200 个任务。负对照（概率性）：warm_stale 分两次上锁先查 g_warm_fb_ok、再查 g_warm_fb_seen，
+      //   或先过时先公布「见过」再记当前的 → 有的解析少于 200 个
+      { NSString *fb3 = [root stringByAppendingPathComponent:@"fb3"]; [NSFileManager.defaultManager createDirectoryAtPath:fb3 withIntermediateDirectories:YES attributes:nil error:nil];
+        fallback = fb3; setenv("DM_MSL_FALLBACK", fb3.fileSystemRepresentation, 1); NSMutableString *m3 = [NSMutableString string];
+        for (int i = 0; i < 200; i++) { NSString *kk = [NSString stringWithFormat:@"a%015x_zz", i]; fixture(kk, @"0123456789abcdef"); [m3 appendFormat:@"S\t%@\t0\n", kk]; }
+        NSString *p3 = [root stringByAppendingPathComponent:@"pso_prefill_race.tsv"]; REQUIRE([m3 writeToFile:p3 atomically:YES encoding:NSUTF8StringEncoding error:nil]);
+        __block _Atomic int bad = 0;
+        for (int r = 0; r < 40; r++) {
+            os_unfair_lock_lock(&g_warm_fb_lk); g_warm_fb_ok = nil; g_warm_fb_seen = nil; os_unfair_lock_unlock(&g_warm_fb_lk);
+            __block _Atomic int ready = 0; dispatch_group_t g = dispatch_group_create();
+            for (int th = 0; th < 4; th++) dispatch_group_async(g, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{ @autoreleasepool {
+                atomic_fetch_add(&ready, 1); while (atomic_load(&ready) < 4) ;
+                if (th == 0) { long f = 0, o = 0; warm_fb_prefill(&f, &o); if (f != 200 || o != 200) atomic_fetch_add(&bad, 1); }
+                else { long ln = 0; NSArray<WarmTask *> *ts = warm_parse(@[p3], &ln); if (ts.count != 200) atomic_fetch_add(&bad, 1); } } });
+            dispatch_group_wait(g, DISPATCH_TIME_FOREVER);
+        }
+        VERIFY(atomic_load(&bad) == 0, "⑬c 先过与 3 条线程的解析同时跑 40 轮：结果不对的 %d 次（期望 0）", atomic_load(&bad)); }
+      warm_fb_seen_drop(); if (nr) chmod([fb2 stringByAppendingPathComponent:@"f000000000000003_b.json"].fileSystemRepresentation, 0644);
+      unsetenv("S2A_WARM_FB_PAR"); fallback = fb0; setenv("DM_MSL_FALLBACK", fb0.fileSystemRepresentation, 1);
+      NSString *src = [NSString stringWithContentsOfFile:@NVN_WARM_FB_SOURCE encoding:NSUTF8StringEncoding error:nil];
+      NSRange a = [src rangeOfString:@"warm_fb_prefill(&pf_files, &pf_ok);"], b = [src rangeOfString:@"NSArray<WarmTask *> *tasks = warm_parse(paths, &lines); warm_fb_seen_drop();"];
+      VERIFY(a.location != NSNotFound && b.location != NSNotFound && a.location < b.location, "⑬ 接线：warm_start 里先过兜底目录排在解析清单之前，解析完清掉「见过」"); }
 
     [NSFileManager.defaultManager removeItemAtPath:root error:nil];
     printf("%s t_nvn_warm_fb：%u 项，%u 项失败（本机现编过的着色器进预热与预取，旧翻译器译过的按单支重译，不当别的游戏版本丢掉）\n", fails ? "✗" : "✓", checks, fails);
