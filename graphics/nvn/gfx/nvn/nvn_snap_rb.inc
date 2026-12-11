@@ -13,7 +13,7 @@
 //   会被系统清掉内容的贴图（预排布、已销毁环里的预排布）：问「内容还在不在」、钉住、读回、标回，这一批全程持 g_bg_purge_mu（逐张时是逐张持）；压缩、写文件在锁外。
 enum { FR_RB_GPU = 0, FR_RB_TEX = 1, FR_RB_AL = 2 };   // 判定照哪个逐张函数：fr_dump_gpu（认多重采样）/ snap_dump_tex / snap_al_dump（不存缓冲视图、父贴图视图，记录里不带序号）
 enum { FR_RB_MAX_N = 256 };
-typedef struct { uint8_t *c; uint32_t *cl; uint32_t nc; int good; } fr_ctex;   // 一张贴图压好的分块体（good = 0：压不小，原样存）
+typedef struct { uint8_t *c; uint32_t *cl; uint32_t nc; int good; compression_algorithm algo; } fr_ctex;   // 一张贴图压好的分块体（good = 0：压不小，原样存）
 typedef struct {
     __unsafe_unretained id<MTLTexture> t;   // 调用方持住；nil = 这一项没有贴图可存
     uint64_t ser; uint8_t mode, chk;        // 调用方填：序号、判定照哪种、要不要先问显卡内容还在不在（会被系统清掉的那类）
@@ -35,11 +35,11 @@ static uint32_t fr_tex_pack_begin(fr_tex_hd *hd, uint64_t n, fr_ctex *o) {   // 
     uint32_t nc = n > 4096 && n < 0x7FFFFFFFull ? (uint32_t)((n + FR_CHUNK - 1) / FR_CHUNK) : 0;
     uint8_t *c = nc ? malloc(n) : NULL; uint32_t *cl = nc ? calloc(nc, 4) : NULL;
     if (!c || !cl) { free(c); free(cl); return 0; }
-    o->c = c; o->cl = cl; o->nc = nc; o->good = 1; return nc;
+    o->c = c; o->cl = cl; o->nc = nc; o->good = 1; o->algo = fr_tex_algo(); return nc;   // 压法在这里（逐张、不并行）取好，各块照它压
 }
 static void fr_tex_pack_chunk(const void *p, uint64_t n, fr_ctex *o, uint32_t k) {   // 压第 k 块（各块互不相干，可并行）；压不小记 good = 0
     uint64_t o2 = (uint64_t)k * FR_CHUNK, m = n - o2 < FR_CHUNK ? n - o2 : FR_CHUNK;
-    size_t r = compression_encode_buffer(o->c + o2, m, (const uint8_t *)p + o2, m, NULL, COMPRESSION_LZFSE);
+    size_t r = compression_encode_buffer(o->c + o2, m, (const uint8_t *)p + o2, m, NULL, o->algo);   // 同 fr_w_tex，缺省 LZ4（nvn_frame_rec.inc fr_tex_algo）
     if (!r || r >= m) __atomic_store_n(&o->good, 0, __ATOMIC_RELAXED); else o->cl[k] = (uint32_t)r;
 }
 static void fr_tex_pack_end(fr_tex_hd *hd, uint64_t n, fr_ctex *o) {   // 定压不压：有一块压不小、或加上块表后不比原长小 → 原样存

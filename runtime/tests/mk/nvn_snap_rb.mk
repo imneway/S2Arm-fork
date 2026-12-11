@@ -15,5 +15,6 @@ $(BUILD)/tests/t_nvn_snap_rb: graphics/nvn/tests/t_nvn_snap_rb.m $(NVN_MTL_DEPS)
 native-test-nvn_snap_rb: $(BUILD)/tests/t_nvn_snap_rb
 	NXGAL_BE=mtl4 $(BUILD)/tests/t_nvn_snap_rb
 	NXGAL_BE=mtl3 $(BUILD)/tests/t_nvn_snap_rb
+	S2A_SNAP_TEX_LZFSE=1 NXGAL_BE=mtl4 $(BUILD)/tests/t_nvn_snap_rb
 TEST_TARGETS += native-test-nvn_snap_rb
 endif

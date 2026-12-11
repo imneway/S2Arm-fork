@@ -4,7 +4,7 @@
 //   make native-test-nvn_snap_rb（runtime/tests/mk/nvn_snap_rb.mk）。直接包含生产 nvn_mtl.m，在真 Metal 上建贴图、登记进各张表。
 //   判据：同一批贴图，成批的存法（*_rb）写出的文件与逐张的存法（fr_dump_gpu / snap_dump_plain / snap_dump_pkg / snap_alias_save）逐字节相同，
 //     返回值、字节数、不存张数、「内容没了」张数也相同——逐张的存法是对照，不是由被测实现推出的期望。逐张那边改了文件格式，这里变红，照着改 nvn_snap_rb.inc。
-//   ① 压一张 + 写一张（fr_tex_pack + fr_tex_put）= fr_w_tex：0 / 1 / 4096 / 4097 字节、整块 / 多一字节、压得小 / 压不小 / 只有一块压不小
+//   ① 压一张 + 写一张（fr_tex_pack + fr_tex_put）= fr_w_tex（LZ4、LZFSE 各一遍，写完拨到另一种压法读回）：0 / 1 / 4096 / 4097 字节、整块 / 多一字节、压得小 / 压不小 / 只有一块压不小
 //      （「每块都压小了、加上块表却不比原长小」这条边界造不出样本：LZFSE 压得动时一块至少省 9 字节（Mac 实测 4097～32768 字节、噪声加末尾零），块表一块只占 4 字节）
 //   ② 四份文件 × 三种一批上限（缺省 64 MB / 300 KB / 1 字节 = 每张一批）逐字节相同。贴图里有：多块压缩的大图、压不小的噪声图、4×4 小图、BC1 两级、深度模板（两个面）、
 //      多重采样（存 / 不认的不存）、只读私有普通贴图、预排布 300 张（一张可清除内容还在、一张已被清掉）、共享存储表（贴图视图、多重采样、不是贴图的对象）、
@@ -51,7 +51,9 @@ static const char *pth(const char *name) { static char b[4][400]; static int k; 
 // ① 压 + 写 = fr_w_tex
 static void t_pack(void) {
     static const uint64_t sizes[] = {0, 1, 4096, 4097, FR_CHUNK, FR_CHUNK + 1, 3 * FR_CHUNK + 777, 1 << 20};
+    for (int lz4 = 0; lz4 < 2; lz4++)   // 两种压法各跑一遍（缺省 LZ4；S2A_SNAP_TEX_LZFSE=1 用 LZFSE）
     for (unsigned q = 0; q < sizeof sizes / sizeof *sizes; q++) for (int kind = 0; kind < 3; kind++) {   // 0 压得小、1 噪声、2 只有第二块是噪声
+        g_fr_tex_lz4 = lz4;
         uint64_t n = sizes[q]; uint8_t *p = malloc(n + 1); uint32_t s = 7 + (uint32_t)q;
         for (uint64_t i = 0; i < n; i++) { int nz = kind == 1 || (kind == 2 && i / FR_CHUNK == 1); p[i] = nz ? (uint8_t)rnd(&s) : (uint8_t)(i / 97); }
         fr_tex_hd h1 = {0}, h2 = {0}; h1.ser = h2.ser = 42 + q; h1.w = h2.w = 3;
@@ -61,8 +63,16 @@ static void t_pack(void) {
         CHECK(ra && rb && [da isEqualToData:db] && !memcmp(&h1, &h2, sizeof h1) && !c.c && !c.cl,
               "① %llu 字节 %s：两种写法 %lu / %lu 字节%s、记录头%s（压缩体 %u 字节，%s）", (unsigned long long)n, kind == 0 ? "压得小" : kind == 1 ? "噪声" : "第二块噪声",
               (unsigned long)da.length, (unsigned long)db.length, [da isEqualToData:db] ? "相同" : "不同", memcmp(&h1, &h2, sizeof h1) ? "不同" : "相同", h2.pad, packed ? "压了" : "原样");
+        // 读回：把开关拨到另一种再读（读按每块开头认压法、不看开关），内容应与原样逐字节相同；压了的，第一块开头 LZ4 是「bv4」、LZFSE 是「bvx」
+        if (n) { g_fr_tex_lz4 = !lz4; FILE *rf = fopen(pth("pk_b"), "rb"); fr_tex_hd hr; uint8_t *back = malloc(n); int rd = rf && fr_r(rf, &hr, sizeof hr) && fr_r_tex(rf, &hr, back); if (rf) fclose(rf);
+            const uint8_t *raw = db.bytes; uint32_t nc = 0; if (packed) memcpy(&nc, raw + sizeof hr, 4); const uint8_t *c0 = packed ? raw + sizeof hr + 4 + 4ull * nc : NULL;
+            CHECK(rd && !memcmp(back, p, n) && (!packed || (c0[0] == 'b' && c0[1] == 'v' && c0[2] == (lz4 ? '4' : 'x'))),
+                  "① %s %llu 字节 %s：读回%s（开关拨到另一种读），第一块开头 %.3s（期望 %s）", lz4 ? "LZ4" : "LZFSE", (unsigned long long)n, kind == 0 ? "压得小" : kind == 1 ? "噪声" : "第二块噪声",
+                  rd && !memcmp(back, p, n) ? "与原样相同" : "不同", packed ? (const char *)c0 : "---", packed ? (lz4 ? "bv4" : "bvx") : "没压");
+            free(back); }
         free(p);
     }
+    g_fr_tex_lz4 = -1;   // 之后各条按环境变量（缺省 LZ4）
 }
 typedef struct { int gpu_n, gpu_sk, plain_n, plain_sk, pkg_n, pkg_gone, al; uint64_t gpu_b, plain_b, pkg_b; int batches_pkg; double t[4]; } res_t;
 static res_t run_old(const char *tag) {

@@ -141,19 +141,26 @@ enum { FR_TK_PLAIN = 0, FR_TK_MS = 1 };
 typedef struct { uint32_t bw, bh, bb, opt; } fr_plane;   // 块宽 / 块高 / 每块字节 / blit 选项（MTLBlitOption）
 typedef struct { uint64_t ser; uint32_t type, fmt, w, h, depth, layers, levels, kind, samples, nplane, pad; fr_plane pl[2]; uint64_t bytes; } fr_tex_hd;
 // 贴图内容压缩（即时存档 / 帧录共用）：hd.pad = 0 → 后面原样跟 hd.bytes 字节（旧文件都是这样）；非 0 → 后面跟 hd.pad 字节的分块压缩体：
-//   u32 块数 n、u32 各块压后长度 × n、各块 LZFSE 数据；每块原长 FR_CHUNK（最后一块可短）。分块是为了多核并行压 / 解——整张单线程压
+//   u32 块数 n、u32 各块压后长度 × n、各块压缩数据（LZ4 或 LZFSE，见 fr_tex_algo）；每块原长 FR_CHUNK（最后一块可短）。分块是为了多核并行压 / 解——整张单线程压
 //   在冻结期间要 2.5 秒（大金刚 340 MB 显卡内容），分块后按核数摊开。显卡内容大片是同色 / 空白，三款实测整份 GPU 文件压到 1/20–1/30
 #include <compression.h>
 enum { FR_CHUNK = 256 << 10 };
+// 各块缺省用 LZ4 压（S2A_SNAP_TEX_LZFSE=1 照旧用 LZFSE）。即时存档的贴图是游戏停着时压的：iPad Pro 11 M4（8 GB）三份贴图文件 655 MB
+//   用 LZFSE 压 0.55 秒，占游戏停住 1.74 秒的三分之一；LZ4 压、解都快几倍，文件大一些（Mac 创の軌跡 375 MB：压 0.10 → 0.01 秒，文件 27.9 → 39.7 MB）。
+//   读的时候按每块开头认是哪种（系统压缩库的块头：LZ4 以「bv4」开头，LZFSE 以「bvx」开头），不看这个开关：两种文件都读得了，旧快照照常能恢复。
+//   不带这段的旧版本读到 LZ4 块会解压失败（compression_decode_buffer 按 LZFSE 解回 0）
+static int g_fr_tex_lz4 = -1;
+static compression_algorithm fr_tex_algo(void) { if (g_fr_tex_lz4 < 0) { const char *e = getenv("S2A_SNAP_TEX_LZFSE"); g_fr_tex_lz4 = !(e && *e == '1'); } return g_fr_tex_lz4 ? COMPRESSION_LZ4 : COMPRESSION_LZFSE; }
+static compression_algorithm fr_tex_algo_of(const uint8_t *c, uint64_t n) { return n >= 3 && c[0] == 'b' && c[1] == 'v' && c[2] == '4' ? COMPRESSION_LZ4 : COMPRESSION_LZFSE; }
 static int fr_w_tex(FILE *f, fr_tex_hd *hd, const void *p, uint64_t n) {
     hd->bytes = n; hd->pad = 0;
     uint32_t nc = n > 4096 && n < 0x7FFFFFFFull ? (uint32_t)((n + FR_CHUNK - 1) / FR_CHUNK) : 0;
     uint8_t *c = nc ? malloc(n) : NULL; uint32_t *cl = nc ? calloc(nc, 4) : NULL; uint64_t tot = 0; int good = c && cl;
     if (good) {
-        __block int bad = 0;
+        __block int bad = 0; compression_algorithm algo = fr_tex_algo();   // 先取好再分给各核（fr_tex_algo 第一次调要读环境变量、写静态量）
         dispatch_apply(nc, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^(size_t k) {
             uint64_t o = (uint64_t)k * FR_CHUNK, m = n - o < FR_CHUNK ? n - o : FR_CHUNK;
-            size_t r = compression_encode_buffer(c + o, m, (const uint8_t *)p + o, m, NULL, COMPRESSION_LZFSE);   // 每块写回自己那段（压后不比原长大才算）
+            size_t r = compression_encode_buffer(c + o, m, (const uint8_t *)p + o, m, NULL, algo);   // 每块写回自己那段（压后不比原长大才算）
             if (!r || r >= m) __atomic_store_n(&bad, 1, __ATOMIC_RELAXED); else cl[k] = (uint32_t)r;
         });
         for (uint32_t k = 0; k < nc; k++) tot += cl[k];
@@ -176,7 +183,7 @@ static int fr_r_tex(FILE *f, const fr_tex_hd *hd, void *dst) {
     __block int bad = off[nc] != hd->pad;
     if (!bad) dispatch_apply(nc, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^(size_t k) {
         uint64_t o = (uint64_t)k * FR_CHUNK, m = hd->bytes - o < FR_CHUNK ? hd->bytes - o : FR_CHUNK;
-        if (compression_decode_buffer((uint8_t *)dst + o, m, body + off[k], off[k + 1] - off[k], NULL, COMPRESSION_LZFSE) != m) __atomic_store_n(&bad, 1, __ATOMIC_RELAXED);
+        if (compression_decode_buffer((uint8_t *)dst + o, m, body + off[k], off[k + 1] - off[k], NULL, fr_tex_algo_of(body + off[k], off[k + 1] - off[k])) != m) __atomic_store_n(&bad, 1, __ATOMIC_RELAXED);
     });
     free(off); free(body); return !bad;
 }
