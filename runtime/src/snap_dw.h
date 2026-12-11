@@ -2,7 +2,8 @@
 // Copyright 2026 S2Arm contributors
 // 即时存档「游戏内存」一层的两处提速（纯 C、头文件即实现；runtime/src/snapshot.c dump_mem 用，runtime/tests/t_snap_dw.c 测）：
 //   一、写游戏内存文件（mem2.bin）直写、不经文件缓存（snap_dw_*）；
-//   二、扫描前多核先取回被系统压缩 / 换出的页（snap_pretouch*、snap_win_want）。
+//   二、扫描前多核先取回被系统压缩 / 换出的页（snap_pretouch*、snap_win_want）；
+//   三、扫描前多核先判零、先算哈希（snap_prescan）。
 #ifndef S2A_SNAP_DW_H
 #define S2A_SNAP_DW_H
 #include <dispatch/dispatch.h>
@@ -119,5 +120,29 @@ static inline size_t snap_win_want(char *wv, const char *vec, size_t i0, size_t 
         wv[i - i0] = v; n += v != 0;
     }
     return n;
+}
+
+// ---- 多核先判零、先算哈希 ----
+//   dump_mem 的逐页循环单线程：每页经新建的只读别名读一遍判零（每页第一次读都要进一次内核挂页），非零的再算哈希（按内容去重）。
+//   iPad Pro 11 M4 上这部分占游戏停住的 0.24～0.34 秒（扫描期间缺页 21～36 万次，与要看的页数同量级）。
+//   做法：每到一个窗口（同先取回的 64 MB 窗口），调用方先把整个窗口建一份只读别名，这里多核把窗口里要看的页判零、非零的算好哈希，记进 cls / hs；
+//   逐页循环照旧单线程、顺序不变（去重表先到先得、段的拼法都不变），只是判零和哈希改成查表——写出的快照与不做时相同。
+//   vec：要看的页（snap_win_want 的结果，按 i0 起的绝对下标读）；cls[k]（第 i0 + k 页）：0 没算（不用看的页 / 被叫停）→ 逐页循环自己算；1 全零；
+//   2 非零，hs[k] 是它的哈希（want_hash = 0 时不算）。al：第 i0 页在别名里的指针。窗口里要看的页不到门槛不起并行，回 0（cls 全 0）；起了回要看的页数
+static inline size_t snap_prescan(const uint8_t *al, uint64_t pg, const char *vec, size_t i0, size_t i1, int want_hash, int (*zero)(const uint8_t *), uint64_t (*hash)(const uint8_t *),
+                                  uint8_t *cls, uint64_t *hs, _Atomic int *stop) {
+    size_t n = i1 - i0, cand = 0; memset(cls, 0, n);
+    for (size_t i = i0; i < i1; i++) cand += (vec[i] & (MINCORE_INCORE | MINCORE_PAGED_OUT)) != 0;
+    if (cand < SNAP_PRE_MIN) return 0;
+    dispatch_apply((n + SNAP_PRE_CHUNK - 1) / SNAP_PRE_CHUNK, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^(size_t c) {
+        size_t a = c * SNAP_PRE_CHUNK, b = a + SNAP_PRE_CHUNK < n ? a + SNAP_PRE_CHUNK : n;
+        for (size_t k = a; k < b; k++) {
+            if (!(vec[i0 + k] & (MINCORE_INCORE | MINCORE_PAGED_OUT))) continue;
+            if (stop && atomic_load_explicit(stop, memory_order_relaxed)) break;
+            const uint8_t *p = al + k * pg;
+            if (zero(p)) cls[k] = 1; else { if (want_hash) hs[k] = hash(p); cls[k] = 2; }
+        }
+    });
+    return cand;
 }
 #endif
