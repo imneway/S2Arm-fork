@@ -303,6 +303,7 @@ lib graphics/nvn/gfx/nvn/nvn_rscale_ops.inc
 lib graphics/nvn/gfx/nvn/nvn_session.inc
 lib graphics/nvn/gfx/nvn/nvn_size_abi.inc
 lib graphics/nvn/gfx/nvn/nvn_snap.inc
+lib graphics/nvn/gfx/nvn/nvn_snap_gpu.inc
 lib graphics/nvn/gfx/nvn/nvn_sparse_tex.inc
 lib graphics/nvn/gfx/nvn/nvn_stex.inc
 lib graphics/nvn/gfx/nvn/nvn_tensor.inc

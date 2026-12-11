@@ -114,6 +114,7 @@ static int snap_drop_dead_pools(int *ids) {
     free(pool); free(dead);
     return nd;
 }
+#include "nvn_snap_gpu.inc"   // gfx_gpu 只存读档那头会写回的 GPU 私有贴图（判定 snap_gpu_addr_ok 存读两头共用）
 static int snap_all_zero(const uint8_t *p, uint64_t n) { return n && !p[0] && !memcmp(p, p + 1, n - 1); }
 static int g_snap_pkg_zero;   // 上一次 snap_put_pkg 里这样处理的张数（日志）
 // 分批写回（iPhone 恢复局在这一层被系统按内存收掉：原先整个文件 655 MB 先全部读进暂存缓冲、建完全部贴图才开始拷，暂存缓冲与 Metal 自动释放对象同时常驻）：
@@ -472,7 +473,8 @@ static int nvn_snap_save_body(const char *dir) {
       free(ta); if (f) ok &= fclose(f) == 0;
       MLOG("即时存档：活着的贴图对象 %u 个（表里 %u 项；对象内存已不可读 %u 个、已换成别的对象 %u 个，已从表里删）", n, tot, nfree, nstale); }
     SNAP_AT("图形 gfx_gpu");
-    { uint64_t gb = 0; int skipped = 0; snprintf(p, sizeof p, "%s/gfx_gpu.bin", dir); int ng = fr_dump_gpu(p, &gb, &skipped); ok &= ng >= 0; MLOG("即时存档：GPU 私有贴图 %d 张 %.0f MB（不存 %d 张）", ng, gb / 1048576.0, skipped); }
+    { uint64_t gb = 0; int skipped = 0; snprintf(p, sizeof p, "%s/gfx_gpu.bin", dir); const char *ga = getenv("S2A_SNAP_GPU_ALL"); g_snap_gpu_pick = !ok ? 0 : ga && *ga == '1' ? 2 : 1;   // nvn_snap_gpu.inc；前面已有失败（含上面清地址表时表分不出、没清成）就不挑：挑要读地址表里的对象，没清过的表里可能有已还掉的内存
+      int ng = fr_dump_gpu(p, &gb, &skipped); g_snap_gpu_pick = 0; ok &= ng >= 0; MLOG("即时存档：GPU 私有贴图 %d 张 %.0f MB（不存 %d 张）", ng, gb / 1048576.0, skipped); }
     SNAP_AT("图形 gfx_plain");
     { uint64_t pb = 0; int sk = 0; snprintf(p, sizeof p, "%s/gfx_plain.bin", dir); int np = snap_dump_plain(p, &pb, &sk); ok &= np >= 0; MLOG("即时存档：只读的显卡私有普通贴图 %d 张 %.0f MB（不存 %d 张）", np, pb / 1048576.0, sk); }
     SNAP_AT("图形 gfx_pkg");
@@ -565,7 +567,7 @@ static int nvn_snap_restore_body(const char *dir) {
         if (f) fclose(f);
         snprintf(p, sizeof p, "%s/gfx_gpu.bin", dir); f = fopen(p, "rb"); uint32_t mg = 0;
         if (f && fr_r(f, &mg, 4) && mg == FR_GPU_MAGIC) { fr_tex_hd hd;
-            while (snap_fread(&hd, sizeof hd, 1, f, "mtl.tex_hd")) { const tex_t *t = nvn_hm_get(&addr, &hd.ser); if (t && t->serial == hd.ser && snap_tex_live(t) && tex_mtl(t)) made++; fr_skip_tex(f, &hd); } }
+            while (snap_fread(&hd, sizeof hd, 1, f, "mtl.tex_hd")) { const tex_t *t = nvn_hm_get(&addr, &hd.ser); if (snap_gpu_addr_ok(t, hd.ser) && tex_mtl(t)) made++; fr_skip_tex(f, &hd); } }   // 判定与存档时挑的同一句（nvn_snap_gpu.inc）
         if (f) fclose(f);
         snap_up_sync();
         fr_restore_gpu(p, &put, &miss);

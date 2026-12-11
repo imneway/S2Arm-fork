@@ -302,6 +302,10 @@ static int fr_blit_planes(id<MTLTexture> t, const fr_tex_hd *hd, id<MTLBuffer> b
 static NSUInteger fr_slices(id<MTLTexture> t) { NSUInteger s = t.arrayLength ? t.arrayLength : 1; return t.textureType == MTLTextureTypeCube || t.textureType == MTLTextureTypeCubeArray ? s * 6 : s; }
 // gpu.bin：[FR_GPU_MAGIC][fr_tex_hd, 内容]…；返回存了几张。*skipped 只剩：缓冲 / 父贴图视图之外、确实存不了的（含模板的多重采样、多重采样数组、没有 ShaderRead 的多重采样、> 256 MB、不认的格式）
 void s2a_snap_progress(const char *layer) __attribute__((weak));   // runtime/src/snapshot.c（nvn_snap.inc 同声明）
+// 即时存档存 gfx_gpu 时 nvn_snap_save_body 置 1（只存读档会写回的）/ 2（只记账，S2A_SNAP_GPU_ALL=1）；帧录、诊断重存是 0，照旧全存（nvn_snap_gpu.inc）。
+//   每线程一份：读档后的诊断重存（S2A_SNAP_REDUMP，后台线程）可能和玩家发起的存档同时跑，共用一个开关的话重存也会被挑
+static _Thread_local int g_snap_gpu_pick;
+static void snap_gpu_pick(NSMutableArray *objs, NSMutableArray<NSNumber *> *sers, int drop);
 static int fr_dump_gpu(const char *path, uint64_t *bytes, int *skipped) {
     FILE *f = fopen(path, "wb"); if (!f) return -1;
     uint32_t mg = FR_GPU_MAGIC; if (!fr_w(f, &mg, 4)) { fclose(f); return -1; }
@@ -309,6 +313,7 @@ static int fr_dump_gpu(const char *path, uint64_t *bytes, int *skipped) {
     pthread_mutex_lock(&g_smu);
     for (uint32_t i = 0; i < g_by_serial.cap; i++) if (nvn_hm_val_at(&g_by_serial, i)) { uint64_t s; memcpy(&s, nvn_hm_key_at_c(&g_by_serial, i), 8); [sers addObject:@(s)]; [objs addObject:(__bridge id)nvn_hm_val_at(&g_by_serial, i)]; }
     pthread_mutex_unlock(&g_smu);
+    if (g_snap_gpu_pick) snap_gpu_pick(objs, sers, g_snap_gpu_pick == 1);   // 即时存档只存读档会写回的（nvn_snap_gpu.inc）
     size_t n = objs.count;
     int saved = 0; *bytes = 0; *skipped = 0;
     for (size_t k = 0; k < n; k++) { @autoreleasepool {   // 每张一个自动释放池（同 nvn_snap.inc snap_dump_tex）
