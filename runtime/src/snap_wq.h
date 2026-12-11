@@ -21,12 +21,13 @@ typedef struct {
     uint64_t put_bytes, done_bytes;      // 累计交来 / 写完（或丢掉）的数据字节
     _Atomic int *stop;                   // 存档被放弃的标志（可空）
     void (*delay)(size_t n);             // 单测用：每段写之前调（模拟盘慢）
+    uint64_t free_ns, free_max, idle_ns; // 诊断：写盘线程放缓冲合计 / 最长一次、空等来货合计（纳秒）
 } snap_wq;
 static inline void *snap_wq_main(void *arg) {
     snap_wq *q = arg; pthread_setname_np("s2a-存档写盘");
     pthread_mutex_lock(&q->mu);
     for (;;) {
-        while (!q->head && !q->closed) pthread_cond_wait(&q->cv_get, &q->mu);
+        if (!q->head && !q->closed) { uint64_t i0 = clock_gettime_nsec_np(CLOCK_UPTIME_RAW); while (!q->head && !q->closed) pthread_cond_wait(&q->cv_get, &q->mu); q->idle_ns += clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - i0; }
         snap_wq_item *it = q->head; if (!it) break;   // 收尾了、队列也空了
         q->head = it->next; if (!q->head) q->tail = NULL;
         if (q->stop && atomic_load(q->stop)) q->err = 1;
@@ -34,7 +35,7 @@ static inline void *snap_wq_main(void *arg) {
         pthread_mutex_unlock(&q->mu);
         int e = 0;
         if (!drop) { if (q->delay) q->delay(it->n); e = snap_dw_put(q->dw, it->hdr, sizeof it->hdr) || snap_dw_put(q->dw, it->data, it->n); }
-        size_t n = it->n; free(it->data); free(it);
+        size_t n = it->n; { uint64_t f0 = clock_gettime_nsec_np(CLOCK_UPTIME_RAW); free(it->data); free(it); uint64_t d = clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - f0; q->free_ns += d; if (d > q->free_max) q->free_max = d; }
         pthread_mutex_lock(&q->mu);
         if (e) q->err = 1;
         q->queued -= n; q->done_bytes += n; q->pending--;
@@ -92,4 +93,10 @@ static inline int snap_wq_finish(snap_wq *q) {
     pthread_mutex_destroy(&q->mu); pthread_cond_destroy(&q->cv_put); pthread_cond_destroy(&q->cv_get);
     return q->err ? -1 : 0;
 }
+// 盘快满时不提前放开（snapshot.c dump_mem 读完那一刻判）：iPad Pro 11 M4 存档所在盘物理空闲只剩 2457 MB（这一局启动时 statfs；系统「可用空间」口径还有 34 GB，差的是要现腾的）时打 Hades，
+//   每次存档写约 1.2 GB：隔 7～8 秒连存的第二次，放开后剩下的 387 / 542 MB 写了 19.5 / 12.7 秒（约 20～40 MB/s，平时不到 1 秒），这段时间画面最长 7.8 秒不出帧、游戏逻辑照跑，
+//   人物在画面冻住时被打死。同机腾出空间后连存 5 次后台 0.43～2.44 秒。读完那一刻查存档所在盘的物理空闲：写完剩下的以后还剩不到 2 GB 就不放开（游戏停到写完），够就照常放开；
+//   查不到按够算。env = S2A_SNAP_THAW_LATE：=0 一律读完就放开（不看空间，对照用）；=1 一律写完才放开在 snapshot.c snap_take_ 判（不设钩子）
+#define SNAP_THAW_SPACE_MARGIN (2ull << 30)
+static inline int snap_thaw_space_ok(const char *env, int known, uint64_t free_bytes, uint64_t left) { if (env && *env == '0') return 1; return !known || free_bytes >= left + SNAP_THAW_SPACE_MARGIN; }
 #endif

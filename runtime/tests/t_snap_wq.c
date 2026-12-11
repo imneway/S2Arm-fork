@@ -115,6 +115,12 @@ int main(void) {
     { FILE *f = fopen(p, "wb"); snap_dw w; snap_dw_begin(&w, f, 1); _Atomic int stop = 1; snap_wq q; snap_wq_start(&q, &w, 64 * MB, &stop); q.delay = NULL;
       int r = snap_wq_wait_below(&q, q.cap, NULL), fin = snap_wq_finish(&q); snap_dw_end(&w); fclose(f);
       CK(r == -1 && fin == -1, "⑨ 队列空着、存档已被放弃：等 / 收尾 期望 -1 / -1 → 实 %d / %d", r, fin); }
+    // ⑩ 盘快满时不提前放开：写完剩下的以后物理空闲不到 2 GB 不放开；查不到按够算；S2A_SNAP_THAW_LATE=0 一律放开（不看空间）
+    { uint64_t G = 1ull << 30;
+      int a = snap_thaw_space_ok(NULL, 1, 18 * G, G / 2), b = snap_thaw_space_ok(NULL, 1, 2 * G + G / 2, G / 2), c = snap_thaw_space_ok(NULL, 1, 2 * G + G / 2 - 1, G / 2), d = snap_thaw_space_ok(NULL, 1, G, 387ull << 20), z = snap_thaw_space_ok(NULL, 1, 0, 0);
+      CK(a == 1 && b == 1 && c == 0 && d == 0 && z == 0, "⑩ 空闲 18 GB / 刚好够（还要写 + 2 GB）/ 差 1 字节 / 1 GB 还要写 387 MB / 0 期望 1 / 1 / 0 / 0 / 0 → 实 %d / %d / %d / %d / %d", a, b, c, d, z);
+      int u = snap_thaw_space_ok(NULL, 0, 0, G), f0 = snap_thaw_space_ok("0", 1, 0, G), e1 = snap_thaw_space_ok("", 1, 0, G), l1 = snap_thaw_space_ok("1", 1, 0, G);
+      CK(u == 1 && f0 == 1 && e1 == 0 && l1 == 0, "⑩ 查不到空闲按够算 / =0 不看空间 / 空串照常看 / =1 照常看（=1 在 snap_take_ 判）期望 1 / 1 / 0 / 0 → 实 %d / %d / %d / %d", u, f0, e1, l1); }
     // ⑧ 接线
     { size_t n; uint8_t *src = slurp("runtime/src/snapshot.c", &n); CK(src && n != (size_t)-1, "⑧ 读不到 runtime/src/snapshot.c（要在仓库根目录跑）");
       if (src) { src[n] = 0; const char *s = (const char *)src;
@@ -122,11 +128,13 @@ int main(void) {
         if (dm && end) { size_t len = (size_t)(end - dm); char *b = malloc(len + 1); memcpy(b, dm, len); b[len] = 0;
           CK(has(b, "if (ol[k] && ol[k] < s.n) { uint8_t *sh = realloc(out[k], ol[k]); if (sh) out[k] = sh; }"), "⑧ dump_mem：压好的段没把缓冲缩到实际长度（队列里按段长占地址空间）");
           long a0 = at(b, "snap_wq_start(&wq, &dw, (size_t)qcap, &g_snap_abandoned)"), a1 = at(b, "snap_wq_wait_below(&wq, wq.cap, snap_progress_tick)"), a2 = at(b, "e |= snap_wq_put(&wq, s.a, s.n, cl, out[k]); out[k] = NULL;"),
-               a3 = at(b, "if (g_dm_read_done()) e = 1;"), a4 = at(b, "snap_wq_wait_below(&wq, 0, snap_progress_tick)"), a5 = at(b, "snap_wq_finish(&wq)"), a6 = at(b, "snap_dw_put(&dw, &z, 8)");
+               a3 = at(b, "if (!g_dm_wq.tight && g_dm_read_done()) e = 1; }"), a4 = at(b, "snap_wq_wait_below(&wq, 0, snap_progress_tick)"), a5 = at(b, "snap_wq_finish(&wq)"), a6 = at(b, "snap_dw_put(&dw, &z, 8)");
           CK(a0 >= 0 && a1 > a0 && a2 > a1, "⑧ dump_mem：起队列 → 每批前等到上限以下 → 数据交队列并置空 的顺序不对（%ld / %ld / %ld）", a0, a1, a2);
           CK(a3 > a2 && a4 > a3 && a5 > a4 && a6 > a5, "⑧ dump_mem：全部交完 → 放开游戏 → 等写完 → 收掉队列 → 结束标记 的顺序不对（%ld / %ld / %ld / %ld / %ld）", a2, a3, a4, a5, a6);
           CK(has(b, "if (!e && !atomic_load(&g_snap_abandoned) && g_dm_read_done)"), "⑧ dump_mem：出错 / 放弃的这次也调了放开");
           CK(has(b, "if (e) snap_wq_cancel(&wq);") && !has(b, "snap_dw_put(&dw, out[k]"), "⑧ dump_mem：出错没作废队列，或数据又直接写");
+          long q0 = at(b, "g_dm_wq.left = snap_wq_queued(&wq);"), q1 = at(b, "int known = !fstatfs(fileno(f), &sf);"), q2 = at(b, "g_dm_wq.tight = !snap_thaw_space_ok(getenv(\"S2A_SNAP_THAW_LATE\"), known, g_dm_wq.free_b, g_dm_wq.left);");
+          CK(q0 >= 0 && q1 > q0 && q2 > q1 && a3 > q2, "⑧ dump_mem：读完那一刻 取还要写的 → 查盘空闲 → 判空间紧 → 不紧才放开 的顺序不对（%ld / %ld / %ld / %ld）", q0, q1, q2, a3);
           free(b); }
         const char *rd = strstr(s, "static int snap_read_done(void) {"); const char *re = rd ? strstr(rd, "\n}\n") : NULL; CK(rd && re, "⑧ 找不到 snap_read_done");
         if (rd && re) { size_t len = (size_t)(re - rd); char *b = malloc(len + 1); memcpy(b, rd, len); b[len] = 0;

@@ -25,6 +25,7 @@
 #include <string.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
+#include <sys/mount.h>   // fstatfs：盘快满时不提前放开（见 snap_wq.h snap_thaw_space_ok）
 #include <sys/clonefile.h>
 #include <sys/xattr.h>
 #include <time.h>
@@ -332,7 +333,9 @@ static _Atomic int g_snap_abandoned;   // 看门狗放弃了这次存档（定�
 //   之后只写自己缓冲里的数据、不再读游戏内存；回非零 = 这次存档作废（剩下的不写）
 static int (*g_dm_read_done)(void);
 uint64_t s2a_host_mem_avail(void);   // hostmem_apple.c（下面看门狗一节也声明了一次）
-static struct { double comp, wait, rest; uint64_t cap, peak, left; } g_dm_wq;   // 写盘队列的账（进日志）：压缩、压缩途中等写盘、读完后写完剩下的（秒）；队列上限、峰值、读完那一刻还没写的（字节）
+static struct { double comp, wait, rest; uint64_t cap, peak, left, free_b; int free_known, tight; } g_dm_wq;   // 写盘队列的账（进日志）：压缩、压缩途中等写盘、读完后写完剩下的（秒）；队列上限、峰值、读完那一刻还没写的（字节）；
+//   读完那一刻存档所在盘的物理空闲（字节）、查没查到、是否因为盘快满没提前放开
+static useconds_t g_dm_slow_us; static void dm_test_slow(size_t n) { (void)n; usleep(g_dm_slow_us); }   // 实测用，见 S2A_SNAP_TEST_WQ_SLOW_MS
 static void snap_progress_tick(void) { s2a_snap_progress(NULL); }
 // 宿主自检（S2A_SNAP_EXTENT_SELFTEST=1，真机验证用）：起局时在临时目录跑一遍 s2a_snap_extent_selftest，结果进日志
 __attribute__((constructor)) static void snap_extent_selftest_ctor(void) {
@@ -453,6 +456,7 @@ static int dump_mem(FILE *f, uint64_t *raw_out, uint64_t *comp_out, int *nreg) {
     memset(&g_dm_wq, 0, sizeof g_dm_wq);
     snap_wq wq; { uint64_t qcap = s2a_host_mem_avail() / 4; if (qcap > (1024ull << 20)) qcap = 1024ull << 20;
                   snap_wq_start(&wq, &dw, (size_t)qcap, &g_snap_abandoned); g_dm_wq.cap = qcap; }
+    { const char *sl = getenv("S2A_SNAP_TEST_WQ_SLOW_MS"); g_dm_slow_us = sl ? (useconds_t)atoi(sl) * 1000 : 0; if (g_dm_slow_us) wq.delay = dm_test_slow; }   // 实测用：写盘线程每段写之前停这么多毫秒（模拟盘慢，看放开后游戏受不受影响）
     // 2) 并行压缩、按序交写盘队列（每批 64 段）
     uint64_t raw = 0, comp = 0; int e = afail;
     for (int b0 = 0; b0 < nsp && !e; b0 += 64) {
@@ -483,16 +487,26 @@ static int dump_mem(FILE *f, uint64_t *raw_out, uint64_t *comp_out, int *nreg) {
     }
     g_dm_wq.comp = now_s() - t_wr0 - g_dm_wq.wait;
     // 游戏内存到这里全部读出、压好了（后面只写队列里自己的缓冲）：可以放开游戏。出错 / 放弃的这次不调（照旧走收尾）
-    if (!e && !atomic_load(&g_snap_abandoned) && g_dm_read_done) { g_dm_wq.left = snap_wq_queued(&wq); if (g_dm_read_done()) e = 1; }
+    if (!e && !atomic_load(&g_snap_abandoned) && g_dm_read_done) { g_dm_wq.left = snap_wq_queued(&wq);
+        // 盘快满（写完剩下的以后物理空闲不到 2 GB）时不放开：这时写盘会被系统现腾空间拖到十几秒，放开了游戏是画面冻住、逻辑照跑（snap_wq.h snap_thaw_space_ok）
+        struct statfs sf; int known = !fstatfs(fileno(f), &sf); g_dm_wq.free_b = known ? (uint64_t)sf.f_bavail * (uint64_t)sf.f_bsize : 0; g_dm_wq.free_known = known;
+        g_dm_wq.tight = !snap_thaw_space_ok(getenv("S2A_SNAP_THAW_LATE"), known, g_dm_wq.free_b, g_dm_wq.left);
+        if (!g_dm_wq.tight && g_dm_read_done()) e = 1; }
     if (e) snap_wq_cancel(&wq);   // 出错 / 放弃：队列里剩的只放不写
     if (snap_wq_wait_below(&wq, 0, snap_progress_tick)) e = 1;
     g_dm_wq.peak = wq.peak; if (snap_wq_finish(&wq)) e = 1;   // 等写盘线程写完、收掉；之后 dw 归本线程
+    // 诊断：写盘线程这次怎么过的（iPad 上放开游戏后偶尔拖到十几秒：分清是 write 本身慢、放缓冲慢，还是写盘线程空等）
+    if (dw.direct) LOG("即时存档拆账（写盘线程）：直写 %u 次、合计 %.2f 秒、最长一次 %.0f ms、超过 100 ms 的 %u 次；放缓冲合计 %.2f 秒、最长一次 %.0f ms；空等来货 %.2f 秒",
+                       dw.w_n, dw.w_ns / 1e9, dw.w_max / 1e6, dw.w_slow, wq.free_ns / 1e9, wq.free_max / 1e6, wq.idle_ns / 1e9);
     if (e) snap_dw_cancel(&dw);   // 出错 / 放弃：缓冲里剩的不写
     int direct = dw.direct; uint64_t z = 0; e |= snap_dw_put(&dw, &z, 8); e |= snap_dw_end(&dw); g_dm_wq.rest = now_s() - t_wr0 - g_dm_wq.comp - g_dm_wq.wait;
     LOG("即时存档：游戏内存扫描 %.2f s（其中多核先取回 %.0f MB 用 %.2f s、多核先判零 %.0f MB 用 %.2f s）、压缩 %.2f s（途中等写盘 %.2f s）、读完后写完剩下的 %.2f s（%s）；"
         "写盘队列上限 %llu MB、峰值 %llu MB、读完那一刻还没写的 %llu MB", t_scan, pre_pages * (double)pg / 1048576.0, pre_s, ps_pages * (double)pg / 1048576.0, ps_s,
         g_dm_wq.comp, g_dm_wq.wait, g_dm_wq.rest, direct ? "直写，不经文件缓存" : "经文件缓存",
         (unsigned long long)(g_dm_wq.cap >> 20), (unsigned long long)(g_dm_wq.peak >> 20), (unsigned long long)(g_dm_wq.left >> 20));
+    if (g_dm_wq.tight) LOG("【黄】即时存档：存储空间紧（读完那一刻存档所在盘物理空闲 %llu MB、还要写 %llu MB，写完剩不到 %llu MB），这次没提前放开游戏、停到写完；腾出空间后恢复读完就放开",
+                           (unsigned long long)(g_dm_wq.free_b >> 20), (unsigned long long)(g_dm_wq.left >> 20), (unsigned long long)(SNAP_THAW_SPACE_MARGIN >> 20));
+    else if (g_dm_wq.free_known) LOG("即时存档拆账（空间）：读完那一刻存档所在盘物理空闲 %llu MB、还要写 %llu MB", (unsigned long long)(g_dm_wq.free_b >> 20), (unsigned long long)(g_dm_wq.left >> 20));
     if (gfd >= 0) LOG("即时存档：客体内存文件后备 已写回文件、不在内存里的页 %llu 个按文件数据区补存（%.1f MB）；按块查：有数据 %llu 段 %.1f MB，兜底 %d 次", (unsigned long long)nfile, nfile * (double)pg / 1048576.0,
                       (unsigned long long)g_ext_n, g_ext_b / 1048576.0, g_ext_fallback);
     if (gfd >= 0 && g_ext_check) LOG("%s即时存档对照：旧方法（整段读回判零）非零页 %llu 个、新方法（按块查）标到其中 %llu 个、漏 %llu 个", g_ext_miss ? "【红】" : "",
@@ -529,6 +543,7 @@ void s2a_snap_thaw(void);   // thread.c
 static _Atomic(const char *) g_snap_layer;
 static _Atomic uint64_t g_snap_tick;
 static _Atomic int g_snap_done_once, g_snap_abandoned, g_snap_dog_on;
+static _Atomic uint64_t g_snap_early_ns;   // 诊断：这次存档读完就放开游戏的时刻（CLOCK_UPTIME_RAW 纳秒；0 = 没放开 / 已收尾），看门狗据此抓「放开后迟迟写不完」的线程现场
 // 逐层实占（存档途中被系统按内存收掉的诊断，玩家包也开）：每层一行「进入时实占 / 层内峰值 / 层内离上限最少」，层内长循环的进度报点顺手采样。
 //   一次存档约 20 行。离上限 = s2a_host_mem_avail（iPhone：os_proc_available_memory；Mac：系统随时能收回给本进程的部分）。只在存档 / 恢复线程上调（两者不同时跑）
 uint64_t s2a_host_mem_avail(void);   // hostmem_apple.c
@@ -558,7 +573,7 @@ static void snap_finish(int ok, const char *dir, int exit_after);
 // 这次存档只收尾一次：看门狗放弃了的，存档线程后来走到收尾时只放开「正在存」
 static void snap_finish_once(int ok, const char *dir, int exit_after) {
     snap_fp_flush();   // 最后一层的实占行
-    atomic_store(&g_snap_dog_on, 0);
+    atomic_store(&g_snap_dog_on, 0); atomic_store(&g_snap_early_ns, 0);
     if (atomic_exchange(&g_snap_done_once, 1)) { atomic_store(&g_snap_busy, 0); LOG("即时存档：看门狗放弃过的那次存档线程现在才走完（结果作废），之后可以再存"); return; }
     snap_finish(ok, dir, exit_after);
 }
@@ -601,6 +616,10 @@ static void *snap_dog(void *arg) {
         // 先取存档线程报的时刻、再取现在：反过来的话存档线程恰在两次读之间报一次（层内长循环报得很密），报的时刻晚于「现在」，
         //   无符号相减下溢成约 1.8e10 秒，好好的存档被当成卡住放弃（玩家诊断包 7 次「存档卡在「游戏内存」18446744073.7 秒」）。饱和减兜底
         uint64_t tick = atomic_load(&g_snap_tick), now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW), idle = now > tick ? now - tick : 0;
+        {   // 诊断：放开游戏后 2.5 秒还没写完 = 不正常（平时不到 1 秒）。抓各线程现场，隔 3 秒再抓一次，一次存档最多两次；不放弃存档
+            static _Thread_local int nd; static _Thread_local uint64_t last; uint64_t en = atomic_load(&g_snap_early_ns);
+            if (en && atomic_load(&g_snap_dog_on) && now > en + 2500000000ull && nd < 2 && now > last + 3000000000ull) { nd++; last = now;
+                LOG("【黄】即时存档诊断：放开游戏后 %.1f 秒还没写完（第 %d 次抓），下面是各线程现场", (now - en) / 1e9, nd); snap_dump_threads(); } }
         if (!atomic_load(&g_snap_dog_on) || idle < SNAP_DOG_NS) continue;
         const char *ly = atomic_load(&g_snap_layer);
         LOG("【红】即时存档：存档卡在「%s」%.1f 秒没前进，放弃这次存档、游戏照常跑；下面是各线程现场（报修用）", ly ? ly : "?", idle / 1e9);
@@ -635,12 +654,13 @@ static void snap_take_(const char *final_dir, int exit_after);
 //   存档树已克隆，服务层共享内存 / 内核账 / 句柄 / 图形层 / 请求日志 / 音频都已写，清单里随游戏变的项（模块落点、命令记录区、线程停法、布局指纹）已写进清单前半，
 //   游戏内存在我们自己的缓冲里。先照原样核对阻塞请求（s2a_snap_cs_moved 要在放开前问：放开后请求照常完成，再问就都算「完成了」），再放开游戏；
 //   之后写盘、memdup.bin、清单后半、换上新快照都在游戏跑着的时候做。回非零 = 有进了请求日志的阻塞请求在存档途中完成，这次作废（剩下的不写）。
-//   S2A_SNAP_THAW_LATE=1：照旧全部写完才放开（排查用）；存完退出进程的测试模式（exit_after）也照旧
+//   盘快满的这次不放开（写完剩下的以后物理空闲不到 2 GB：写盘会拖到十几秒、放开了是画面冻住而游戏照跑，见 snap_wq.h snap_thaw_space_ok，dump_mem 里读完那一刻判）；
+//   S2A_SNAP_THAW_LATE=1：一律全部写完才放开（排查用），=0：一律读完就放开（不看空间，对照用）；存完退出进程的测试模式（exit_after）也照旧不提前放开
 static int g_early_done, g_early_mv; static double g_early_t;
 static int snap_read_done(void) {
     int s2a_snap_cs_moved(void);
     g_early_mv = s2a_snap_cs_moved(); g_early_done = 1;
-    s2a_snap_thaw(); g_early_t = now_s();
+    s2a_snap_thaw(); g_early_t = now_s(); atomic_store(&g_snap_early_ns, clock_gettime_nsec_np(CLOCK_UPTIME_RAW));   // 诊断：见 g_snap_early_ns
     return g_early_mv != 0;
 }
 static void snap_take(const char *final_dir) { const char *x = getenv("S2A_SNAP_EXIT"); snap_take_(final_dir, x && *x == '1'); }   // 测试定时器：缺省同产品（存完接着玩），S2A_SNAP_EXIT=1 存完退出
@@ -650,7 +670,7 @@ static void snap_take_(const char *final_dir, int exit_after) {
     static char tmpd[2048]; snprintf(tmpd, sizeof tmpd, "%s.new", final_dir); rmtree(tmpd);
     const char *dir = tmpd;
     if (mkdir(dir, 0755)) { LOG("【红】即时存档：建不了快照临时目录 %s（errno %d），不存", dir, errno); snap_finish_once(0, final_dir, 0); return; }
-    snap_dog_start(final_dir, exit_after);
+    atomic_store(&g_snap_early_ns, 0); snap_dog_start(final_dir, exit_after);
     s2a_snap_progress("存档目录哈希"); snap_id id; current_id(&id);   // 冻结前算存档目录哈希（冻结后游戏不再写）
     s2a_snap_progress("验证截图");
     {   // 存档时刻的画面：整帧 a_last.png（验证用）+ 320×180 缩略图 thumb.png（游戏库卡片 / 提示 / 启动器 / 备份清单读它）

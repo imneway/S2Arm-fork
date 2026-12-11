@@ -16,6 +16,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
+#include <time.h>
 #include <unistd.h>
 #include "snapalias.h"
 
@@ -26,10 +27,16 @@
 //   写出的字节与 fwrite 完全相同（单测逐字节比）。直写开不了（缓冲分不出 / fcntl 失败）自动退回经文件缓存（fwrite）。
 #define SNAP_DW_CAP (8u << 20)   // 一块缓冲：页大小（16 KiB）的整数倍
 #define SNAP_DW_PAGE 16384u
-typedef struct { FILE *f; int fd, direct, err; uint8_t *buf; size_t n; } snap_dw;   // err：写失败过 / 调用方作废（之后的 put 都回 -1、不再写，end 丢掉缓冲里剩的）
+typedef struct { FILE *f; int fd, direct, err; uint8_t *buf; size_t n; uint64_t w_ns, w_max; uint32_t w_n, w_slow; } snap_dw;   // err：写失败过 / 调用方作废（之后的 put 都回 -1、不再写，end 丢掉缓冲里剩的）；w_*（诊断）：直写的 write 调用合计 / 最长一次（纳秒）、次数、超过 100 ms 的次数
 static inline int snap_dw_write_all(int fd, const uint8_t *p, size_t n) {
     while (n) { ssize_t w = write(fd, p, n); if (w <= 0) { if (w < 0 && errno == EINTR) continue; return -1; } p += w; n -= (size_t)w; }   // 写 0 字节也算败（不空转）
     return 0;
+}
+// 诊断：同上，记这一次写用了多久（iPad 上放开游戏后写盘偶尔掉到约 20 MB/s，要分清是 write 本身慢还是写盘线程没在写）
+static inline int snap_dw_write_timed(snap_dw *w, const uint8_t *p, size_t n) {
+    uint64_t t0 = clock_gettime_nsec_np(CLOCK_UPTIME_RAW); int e = snap_dw_write_all(w->fd, p, n); uint64_t d = clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - t0;
+    w->w_ns += d; w->w_n++; if (d > w->w_max) w->w_max = d; if (d > 100000000ull) w->w_slow++;
+    return e;
 }
 // 开始：f 是刚打开、还没写过的文件。want_direct 且条件齐才直写，实际用的写法记在 w->direct
 static inline void snap_dw_begin(snap_dw *w, FILE *f, int want_direct) {
@@ -47,7 +54,7 @@ static inline int snap_dw_put(snap_dw *w, const void *p, size_t n) {
     while (n) {
         size_t k = SNAP_DW_CAP - w->n; if (k > n) k = n;
         memcpy(w->buf + w->n, s, k); w->n += k; s += k; n -= k;
-        if (w->n == SNAP_DW_CAP) { w->n = 0; if (snap_dw_write_all(w->fd, w->buf, SNAP_DW_CAP)) { w->err = 1; return -1; } }
+        if (w->n == SNAP_DW_CAP) { w->n = 0; if (snap_dw_write_timed(w, w->buf, SNAP_DW_CAP)) { w->err = 1; return -1; } }
     }
     return 0;
 }
