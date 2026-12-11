@@ -273,6 +273,7 @@ static uint64_t blob_resolve(const char *id) {
     blob_res k; snprintf(k.id, sizeof k.id, "%s", id); const blob_res *r = bsearch(&k, g_blres, g_nblres, sizeof *g_blres, blres_cmp);
     return r ? r->p : 0;
 }
+#include "snap_hofix.h"   // 恢复时换算宿主指针不误改游戏数据（成片函数桩要邻字是指针才换、没用过的宿主数据段不存）
 #define HO_MAGIC 0x33304F48u   // "HO03"：值 + 身份；段 = 名字 + 起点 + 长度
 int s2a_snap_hostslot_at(size_t i, uint64_t *where, uint64_t *v);   // loader.c
 // 弱链接[host,ios,touchtest]：gl_snap_handout_now（GL 出图层 egl.m 提供：映射着的缓冲指针在存档这一刻登记；不链图形库的宿主构建没有）
@@ -285,8 +286,10 @@ static int handout_save(FILE *f) {
       for (int i = 0; i < 4; i++) s2a_snap_handout_id(s2a_snap_ro_resolve(ro[i]), ro[i]); }   // v = 0：已作废（补绑到 NRO）
     pthread_mutex_lock(&g_ho_mu); uint32_t mg = HO_MAGIC; uint64_t n = g_nho; int e = fwrite(&mg, 4, 1, f) != 1 || fwrite(&n, 8, 1, f) != 1;
     for (size_t i = 0; i < g_capho && !e; i++) if (g_ho[i].v) e |= fwrite(&g_ho[i], sizeof g_ho[i], 1, f) != 1;
-    e |= fwrite(&g_nhor, sizeof g_nhor, 1, f) != 1 || fwrite(g_hor, sizeof g_hor[0], (size_t)g_nhor, f) != (size_t)g_nhor;
-    pthread_mutex_unlock(&g_ho_mu); LOG("即时存档：交给游戏的宿主指针 %llu 个、宿主数据段 %d 段", (unsigned long long)n, g_nhor); return e ? -1 : 0;
+    const int hoall = !snap_hofix_on();   // S2A_SNAP_HOFIX=0（对照用）= 改动前：整表写
+    int nhu = 0; for (int i = 0; i < g_nhor; i++) nhu += hoall || snap_hofix_range_used(g_hor[i].lo, g_hor[i].n);   // 内容全零的段 = 这一局没用过，不存（snap_hofix.h ②）
+    e |= fwrite(&nhu, sizeof nhu, 1, f) != 1; for (int i = 0; i < g_nhor && !e; i++) if (hoall || snap_hofix_range_used(g_hor[i].lo, g_hor[i].n)) e |= fwrite(&g_hor[i], sizeof g_hor[0], 1, f) != 1;
+    pthread_mutex_unlock(&g_ho_mu); LOG("即时存档：交给游戏的宿主指针 %llu 个、宿主数据段 %d 段（登记 %d 段，内容全零没用过的不存）", (unsigned long long)n, nhu, g_nhor); return e ? -1 : 0;
 }
 // 恢复：身份 → 本进程的值（0 = 解析不了）
 uint64_t s2a_snap_hostslot_value(uint64_t where);   // loader.c
@@ -1003,15 +1006,17 @@ static int load_mem(const char *dir, uint64_t *raw_out) {
     int hobad = 0;   // 交出指针 / 数据段换算失败（与解压失败分开计）
     g_blob_dir = dir;
     uint64_t nm = 0, nunres = 0, nsame = 0, *from = NULL, *to = NULL, *rg = calloc(128, 8), *rgto = calloc(64, 8), *hk = NULL, *hv = NULL; int nr2 = 0; size_t hcap = 1;
+    uint8_t *fden = NULL, *hd = NULL;   // 各项是不是成片函数桩（snap_hofix.h ①）：from[] 同下标 / hk[] 同槽
     { FILE *hf = open_in(dir, "handout.bin", "rb"); uint32_t mg = 0;
       if (!hf || fread(&mg, 4, 1, hf) != 1 || mg != HO_MAGIC || fread(&nm, 8, 1, hf) != 1) { LOG("【红】即时存档恢复：快照缺交出指针表（或是旧格式）"); hobad++; nm = 0; }
-      from = malloc(8 * (nm ? nm : 1)); to = malloc(8 * (nm ? nm : 1)); size_t k2 = 0;
+      from = malloc(8 * (nm ? nm : 1)); to = malloc(8 * (nm ? nm : 1)); size_t k2 = 0; fden = calloc(nm ? nm : 1, 1);
       for (uint64_t i = 0; i < nm; i++) { ho_ent he; if (fread(&he, sizeof he, 1, hf) != 1) { hobad++; break; } he.id[sizeof he.id - 1] = 0;
           uint64_t nv = handout_resolve(he.id);
           if (!nv) { if (nunres++ < 4) LOG("【红】即时存档恢复：交出的宿主指针 %#llx（%s）在本版解析不了", (unsigned long long)he.v, he.id); continue; }
           s2a_snap_handout_id(nv, he.id);   // 本进程的值按原身份登记：恢复局里再存时这些指针照样能换算
           if (nv == he.v) { nsame++; continue; }
-          from[k2] = he.v; to[k2++] = nv; }
+          from[k2] = he.v; if (fden) fden[k2] = (uint8_t)snap_hofix_class_dense(he.id);
+          to[k2++] = nv; }
       nm = k2;
       // 段：按名字找本进程的同名段；长度不同 = 布局变了，段内指针不能换算
       int na = 0; struct { uint64_t lo, n; char name[32]; } ar[64];
@@ -1025,20 +1030,19 @@ static int load_mem(const char *dir, uint64_t *raw_out) {
       } else if (mg == HO_MAGIC) { LOG("【红】即时存档恢复：交出的宿主数据段表读不了"); hobad++; }
       if (hf) fclose(hf);
       if (nunres) hobad++;
-      while (hcap < nm * 4 + 4) hcap <<= 1; hk = calloc(hcap, 8); hv = calloc(hcap, 8);
-      for (size_t i = 0; i < nm; i++) { size_t j = (from[i] * 0x9E3779B97F4A7C15ull) >> 40 & (hcap - 1); while (hk[j]) j = (j + 1) & (hcap - 1); hk[j] = from[i]; hv[j] = to[i]; } }
+      while (hcap < nm * 4 + 4) hcap <<= 1; hk = calloc(hcap, 8); hv = calloc(hcap, 8); hd = calloc(hcap, 1);
+      for (size_t i = 0; i < nm; i++) { size_t j = (from[i] * 0x9E3779B97F4A7C15ull) >> 40 & (hcap - 1); while (hk[j]) j = (j + 1) & (hcap - 1); hk[j] = from[i]; hv[j] = to[i]; if (hd && fden) hd[j] = fden[i]; } }
     uint64_t lo = ~0ull, hi = 0; for (size_t i = 0; i < nm; i++) { if (from[i] < lo) lo = from[i]; if (from[i] > hi) hi = from[i]; }
     if (!nm) { lo = 1; hi = 0; }
     const int fix = nm || nr2;
     // 一段内存里的宿主指针按对照表换算，回替换了几处（经文件写的段在缓冲里换算、原地写的段在目标地址换算，结果相同）
-    uint64_t (^ptrfix)(uint64_t *, size_t) = ^uint64_t(uint64_t *p, size_t nw) {
-        uint64_t k = 0;
-        for (size_t w = 0; w < nw; w++) { uint64_t x = p[w];
-            for (int q = 0; q < nr2; q++) if (x >= rg[2 * q] && x < rg[2 * q] + rg[2 * q + 1]) { p[w] = rgto[q] + (x - rg[2 * q]); k++; x = 0; break; }
-            if (!x || x < lo || x > hi) continue; size_t j = (x * 0x9E3779B97F4A7C15ull) >> 40 & (hcap - 1);
-            while (hk[j]) { if (hk[j] == x) { p[w] = hv[j]; k++; break; } j = (j + 1) & (hcap - 1); } }
-        return k;
-    };
+    //   换算本身在 snap_hofix.h（snap_hofix_words：成片函数桩要同一 4 KB 块里的邻字也是指针才换，其余同原先——先看段、再查表）；ga = 这段内容的游戏地址
+    uint64_t glo = ~0ull, ghi = 0; for (int i = 0; i < nr; i++) { if (rv[i].a < glo) glo = rv[i].a; if (rv[i].a + rv[i].n > ghi) ghi = rv[i].a + rv[i].n; }
+    { uint64_t wb = 0, ws = 0; s2a_window_get(&wb, &ws); const s2a_layout *ly = s2a_layout_get();   // 游戏地址范围 = 存下的内容 ∪ 整个窗口 ∪ 别名区（代码段、全零页、别名区不在存下的内容里，指向它们的也是指针）
+      if (ws) { if (wb < glo) glo = wb; if (wb + ws > ghi) ghi = wb + ws; }
+      if (ly && ly->alias_size) { if (ly->alias_base < glo) glo = ly->alias_base; if (ly->alias_base + ly->alias_size > ghi) ghi = ly->alias_base + ly->alias_size; } }
+    const snap_hofix hofix = {hk, hv, snap_hofix_on() ? hd : NULL, hcap, rg, rgto, nr2, lo, hi, glo, ghi}; snap_hofix_skip *hoskip = calloc(1, sizeof *hoskip);
+    uint64_t (^ptrfix)(uint64_t *, size_t, uint64_t) = ^uint64_t(uint64_t *p, size_t nw, uint64_t ga) { return snap_hofix_words(&hofix, p, nw, ga, hoskip); };
     // 写回：固定几个工作线程按序领记录，每个线程一块缓冲（记录最长 8 MB，见 dump_mem 的 CH）
     __block int bad = 0, wbad = 0, rbad = 0; __block uint64_t nrep = 0; __block int next = 0;
     size_t nwk = (size_t)sysconf(_SC_NPROCESSORS_ONLN); if (nwk < 1) nwk = 1; if (nwk > 16) nwk = 16;
@@ -1052,7 +1056,7 @@ static int load_mem(const char *dir, uint64_t *raw_out) {
                 else {
                     if ((!cb && !(cb = malloc(maxcl))) || s2a_memfile_read(fd, cb, rv[i].cl, rv[i].o)) { __atomic_add_fetch(&rbad, 1, __ATOMIC_RELAXED); continue; }
                     if (compression_decode_buffer((uint8_t *)rv[i].a, rv[i].n, cb, rv[i].cl, NULL, COMPRESSION_LZ4) != rv[i].n) { __atomic_add_fetch(&bad, 1, __ATOMIC_RELAXED); continue; } }
-                if (fix) k += ptrfix((uint64_t *)rv[i].a, rv[i].n / 8);
+                if (fix) k += ptrfix((uint64_t *)rv[i].a, rv[i].n / 8, rv[i].a);
                 continue; }
             if (!buf && !(buf = malloc(bufn))) { __atomic_add_fetch(&wbad, 1, __ATOMIC_RELAXED); continue; }
             const uint8_t *src = buf;
@@ -1060,7 +1064,7 @@ static int load_mem(const char *dir, uint64_t *raw_out) {
             else {
                 if ((!cb && !(cb = malloc(maxcl))) || s2a_memfile_read(fd, cb, rv[i].cl, rv[i].o)) { __atomic_add_fetch(&rbad, 1, __ATOMIC_RELAXED); continue; }
                 if (compression_decode_buffer(buf, rv[i].n, cb, rv[i].cl, NULL, COMPRESSION_LZ4) != rv[i].n) { __atomic_add_fetch(&bad, 1, __ATOMIC_RELAXED); continue; } }
-            if (fix) k += ptrfix((uint64_t *)buf, rv[i].n / 8);
+            if (fix) k += ptrfix((uint64_t *)buf, rv[i].n / 8, rv[i].a);
             off_t off = (off_t)foff[i]; uint64_t done = 0;
             while (done < rv[i].n) { ssize_t w = pwrite(gfd, src + done, (size_t)(rv[i].n - done), off + (off_t)done); if (w <= 0) { if (w < 0 && errno == EINTR) continue; break; } done += (uint64_t)w; }
             if (done != rv[i].n) __atomic_add_fetch(&wbad, 1, __ATOMIC_RELAXED);
@@ -1071,6 +1075,11 @@ static int load_mem(const char *dir, uint64_t *raw_out) {
     if (wbad) LOG("【红】即时存档恢复：页内容经后备文件写回失败 %d 段（errno %d）", wbad, errno);
     if (rbad) LOG("【红】即时存档恢复：页内容读取 / 缓冲分配失败 %d 段（errno %d）", rbad, errno);
     LOG("%s即时存档恢复：交出的宿主指针按身份换算 %llu 个（同址 %llu、解析不了 %llu），数据段 %d 段，游戏内存里替换 %llu 处", nunres ? "【红】" : "", (unsigned long long)nm, (unsigned long long)nsame, (unsigned long long)nunres, nr2, (unsigned long long)nrep);
+    if (hoskip && atomic_load(&hoskip->n)) {   // 见 snap_hofix.h ①
+        char ls[SNAP_HOFIX_SKIP_KEEP * 48] = ""; size_t at = 0; uint64_t hn = atomic_load(&hoskip->n);
+        for (uint64_t i = 0; i < hn && i < SNAP_HOFIX_SKIP_KEEP; i++) at += (size_t)snprintf(ls + at, sizeof ls - at, " %#llx=%#llx", (unsigned long long)hoskip->a[i], (unsigned long long)hoskip->v[i]);
+        LOG("【黄】即时存档恢复：游戏内存里 %llu 个字与交出的 NVN 桩地址同值、但前后两个字都是非零的非指针，当游戏数据没有换算（前几处 地址=值：%s）", (unsigned long long)hn, ls); }
+    free(hoskip); free(fden); free(hd);
     LOG("即时存档恢复：页内容拆账 映射核对 + 放开写 %.2f、写回 + 指针换算 %.2f（秒）；经后备文件写 %d 段 %.0f MB、经映射写 %d 段", tp0 - t_lm0, tp1 - tp0, nviaf, bviaf / 1048576.0, nr - nviaf);
     free(hk); free(hv); free(from); free(to); free(rg); free(rgto); free(viaf); free(foff); bad += wbad + rbad;
     // 按内容去重的页（memdup.bin，存时只记「这页 = 那页」）：源页已写回、宿主指针已换算，整页拷过去（换算按内容做，拷来的就是换算后的）。
