@@ -23,7 +23,7 @@ namespace S2A.Services
     //   空目录：LibHac RomFsBuilder 只收文件，mod 里的空目录加不进去；原 RomFS 本来也由它按文件建（RomFsIndex.Write、RomFsFromDirectory），没有空目录可丢。
     //   不处理：mod 里非 RomFS 的东西（exefs/ 代码补丁、cheats/ 金手指等，各记一行黄）；符号链接（不跟随，记黄）；DLC（aoc）的 RomFS。
     //   游戏运行中 mod 文件被删 / 改：读到时回失败码、报红（不抛异常穿出服务边界）；改 mod 要先结束游戏。
-    public static class RomFsMods
+    public static partial class RomFsMods   // partial：进程内重启复用叠好的布局在 RomFsModsReuse.cs
     {
         public const string DirName = "mods";
         internal static Action<string> Log = line => Console.Error.WriteLine(line);
@@ -43,7 +43,7 @@ namespace S2A.Services
         public static IStorage ApplyAtLaunch(IStorage baseStorage, int programIndex, ulong programId)
         {
             string dir = ModsDir();
-            return dir == null ? baseStorage : Apply(baseStorage, dir, programIndex, programId);
+            return dir == null ? baseStorage : ApplyReusing(baseStorage, dir, programIndex, programId);   // mods/ 与原包文件表都和之前一样时复用叠好的布局（RomFsModsReuse.cs）
         }
 
         // 宿主路径 → 相对 romfs/ 的 RomFS 路径（/ 分隔）；只把本平台的分隔符换成 /，Unix 上文件名里的 \ 原样留着（下面按坏名字拒）
@@ -474,7 +474,7 @@ namespace S2A.Services
 
         // 叠好 mod 的镜像：有序区间表（文件 → 原镜像偏移或 mod 文件；文件数据以外的非零字节段 → 内存），区间之间是全零填充。
         //   布局由 LibHac RomFsBuilder 建（只给长度的文件），同 RomFsIndex.Write 的做法；读法同 RomFsIndex.IndexedStorage，按偏移读、无读位置状态
-        private sealed class ModdedStorage : IStorage
+        private sealed partial class ModdedStorage : IStorage   // partial：RomFsModsReuse.cs
         {
             private readonly IStorage _base;
             private readonly long _size;
