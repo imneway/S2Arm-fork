@@ -4683,6 +4683,11 @@ static int tex_swap_locked(id<MTLTexture> base, id<MTLTexture> w, int do_pkg, ui
         void *old = nvn_hm_val_at(&g_alias, i); nvn_hm_val_set(&g_alias, i, (void *)CFBridgingRetain(w)); CFRelease(old); n++;
     }
     if (g_alias_set && CFSetContainsValue(g_alias_set, bp)) { CFSetRemoveValue(g_alias_set, bp); CFSetAddValue(g_alias_set, wp); }
+    // 虚拟池上「GPU 写过」的记录（g_vpw，#2382）认的是那次写进去的贴图对象：存储换了（内容已拷进新存储），记录跟着换。
+    //   不换：内部分辨率把共享表里那张换成放大的存储后，记录还指着旧对象，vpkg_gpu_shared 判「不是共享表里那张写的」、经页表的描述按页重读
+    //   （页里没有 GPU 画的），它再被画时又把原尺寸、按页建的贴图交给共享表，开遍前再放大——每遍丢一次先前画的。
+    //   010015100B514000 的场景颜色缓冲（虚拟池 1920x1080 R11G11B10F、无用途位）：匹配屏幕 1.26 倍下读即时存档后场景整片黑、界面照画（t_nvn_vpool_rscale_swap）
+    for (uint32_t i = 0; i < g_vpw.cap; i++) { vpw_rec *r = nvn_hm_val_at(&g_vpw, i); if (r && r->o == bp) r->o = wp; }
     return n;
 }
 static uint64_t g_pkg_uploads, g_pkg_reuploads, g_pkg_miss, g_pkg_same, g_pkg_gpu_writes, g_pkg_gpu_kept, g_pkg_partial;
