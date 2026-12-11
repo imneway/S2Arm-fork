@@ -326,6 +326,7 @@ int s2a_snap_page_released(uint64_t hp) __attribute__((weak));   // svc_mem.c：
 static _Atomic int g_snap_abandoned;   // 看门狗放弃了这次存档（定义在看门狗一节）：游戏已解冻、内存权限已还原，存档线程不能再读游戏内存
 #include "snapalias.h"   // 读游戏内存走只读别名（D-KNAN：原页权限不动，宿主线程冻结期间改原页权限也不影响读）
 #include "snapfile.h"   // 后备文件里「已写回、不在内存里」的页按实际分配的块找（snap_file_mark），单测与宿主自检同一份
+#include "snap_dw.h"   // 写 mem2.bin 直写（snap_dw_*）、扫描前多核先取回（snap_pretouch_seg / snap_win_want），单测 runtime/tests/t_snap_dw.c
 static void snap_progress_tick(void) { s2a_snap_progress(NULL); }
 // 宿主自检（S2A_SNAP_EXTENT_SELFTEST=1，真机验证用）：起局时在临时目录跑一遍 s2a_snap_extent_selftest，结果进日志
 __attribute__((constructor)) static void snap_extent_selftest_ctor(void) {
@@ -343,6 +344,7 @@ static int dump_mem(FILE *f, uint64_t *raw_out, uint64_t *comp_out, int *nreg) {
     g_ext_n = g_ext_b = g_ext_old_nz = g_ext_new_nz = g_ext_miss = 0; g_ext_fallback = 0; { const char *e = getenv("S2A_SNAP_EXTENT_CHECK"); g_ext_check = e && *e == '1'; }
     g_dump_noread = 0; g_dump_noread_b = 0; g_dump_released = 0; g_ndup = 0;
     size_t hcap = 1 << 16, hn = 0; uint64_t *hk = calloc(hcap, 8), *hv = calloc(hcap, 8); double t_hash = 0;   // 去重表：页哈希 → 首次出现的页地址
+    static char pre_wv[SNAP_PRE_WIN]; size_t pre_pages = 0; double pre_s = 0, t_scan0 = now_s();   // 多核先取回：当前窗口要看的页（snap_win_want）、取回页数、用时
     // 1) 收集要存的连续页段：当前可读、非代码、不在服务层共享内存里、驻留（含换出）、非全零
     for (vm_address_t a = base; a < base + size; ) {   // vm_region_*_64：iOS SDK 不给 mach_vm.h（同 vawin.c / far.c）
         vm_address_t r = a; vm_size_t sz = 0; natural_t depth = 0; vm_region_submap_info_data_64_t info; mach_msg_type_number_t cnt = VM_REGION_SUBMAP_INFO_COUNT_64;
@@ -389,6 +391,13 @@ static int dump_mem(FILE *f, uint64_t *raw_out, uint64_t *comp_out, int *nreg) {
             // 看门狗：一段里逐页判零每 4096 页（64 MB）报一次时刻。文件后备下一段可达几十 GB、页要从文件读回，整段扫完超过 10 秒，
             //   原先只在段与段之间报，被当成卡住放弃（Mac 强制文件后备一款游戏 62 GB 窗口，卡在 dump_mem 本身）
             if (!(i & 4095)) { s2a_snap_progress(NULL); if (atomic_load(&g_snap_abandoned)) break; }
+            // 多核先取回（snap_dw.h）：每到一个 64 MB 窗口的开头（刚报过看门狗进度），先定出这个窗口里逐页循环真会看的页，
+            //   再并行把其中被系统压缩 / 换出的页读回来；不可读段经只读别名读。文件后备开着也做
+            if (!(i % SNAP_PRE_WIN)) {
+                double tp = now_s(); size_t wn = (i + SNAP_PRE_WIN < np ? i + SNAP_PRE_WIN : np) - i, tried = 0;
+                snap_win_want(pre_wv, vec, i, i + wn, lo, pg, noread, s2a_snap_page_released, sb, sn, ns);
+                snap_pretouch_seg(lo + i * pg, pg, pre_wv, 0, wn, noread, &g_snap_abandoned, &tried);
+                pre_pages += tried; pre_s += now_s() - tp; if (atomic_load(&g_snap_abandoned)) break; }
             if (!(vec[i] & (MINCORE_INCORE | MINCORE_PAGED_OUT))) continue;
             // 游戏已释放、宿主还没清零的页（文件后备懒清零：设成不可访问、内容是作废的旧数据，再放出来时才清零）：语义上是零页，不存——
             //   原先它们按「不可读但有用」临时加读整段存进快照（iPhone 缺省开文件后备，小游戏释放过的堆全进了快照）
@@ -422,6 +431,9 @@ static int dump_mem(FILE *f, uint64_t *raw_out, uint64_t *comp_out, int *nreg) {
         if (afail) break;
     }
     if (afail) LOG("【红】即时存档：游戏内存建只读别名失败（地址空间不够或段不可读），放弃这次存档（游戏照常跑）");
+    double t_scan = now_s() - t_scan0, t_wr0 = now_s();
+    // 写 mem2.bin 直写、不经文件缓存（snap_dw.h；开不了自动退回 fwrite，写出的字节相同）。已放弃 / 别名建不出的这次不分缓冲
+    snap_dw dw; snap_dw_begin(&dw, f, !atomic_load(&g_snap_abandoned) && !afail);
     // 2) 并行压缩、按序写出（每批 64 段）
     uint64_t raw = 0, comp = 0; int e = afail;
     for (int b0 = 0; b0 < nsp && !e; b0 += 64) {
@@ -439,14 +451,20 @@ static int dump_mem(FILE *f, uint64_t *raw_out, uint64_t *comp_out, int *nreg) {
         for (int k = 0; k < bn && !e; k++) if (bad[k]) { e = 1; LOG("【红】即时存档：游戏内存段 %#llx +%llu 建只读别名或分配缓冲失败，放弃这次存档（游戏照常跑）", (unsigned long long)sp[b0 + k].a, (unsigned long long)sp[b0 + k].n); }
         for (int k = 0; k < bn && !e; k++) {
             span_t s = sp[b0 + k]; uint64_t cl = ol[k] ? ol[k] : s.n;
-            e |= fwrite(&s.a, 8, 1, f) != 1 || fwrite(&s.n, 8, 1, f) != 1 || fwrite(&cl, 8, 1, f) != 1;
-            e |= fwrite(out[k], 1, cl, f) != cl;
+            // 直写时一批最多 512 MB 同步写盘：每 8 段（最多 64 MB）报一次看门狗；放弃后不再写（写的是压缩时拷出来的缓冲，放弃了这份就作废）
+            if (!(k & 7)) s2a_snap_progress(NULL);
+            if (atomic_load(&g_snap_abandoned)) { e = 1; break; }
+            e |= snap_dw_put(&dw, &s.a, 8) || snap_dw_put(&dw, &s.n, 8) || snap_dw_put(&dw, &cl, 8);
+            e |= snap_dw_put(&dw, out[k], cl);
             raw += s.n; comp += cl;
         }
         for (int k = 0; k < bn; k++) free(out[k]);
         free(out); free(ol); free(bad);
     }
-    uint64_t z = 0; e |= fwrite(&z, 8, 1, f) != 1;
+    if (e) snap_dw_cancel(&dw);   // 出错 / 放弃：缓冲里剩的不写
+    int direct = dw.direct; uint64_t z = 0; e |= snap_dw_put(&dw, &z, 8); e |= snap_dw_end(&dw);
+    LOG("即时存档：游戏内存扫描 %.2f s（其中多核先取回 %.0f MB 用 %.2f s）、压缩并写文件 %.2f s（%s）", t_scan, pre_pages * (double)pg / 1048576.0, pre_s, now_s() - t_wr0,
+        direct ? "直写，不经文件缓存" : "经文件缓存");
     if (gfd >= 0) LOG("即时存档：客体内存文件后备 已写回文件、不在内存里的页 %llu 个按文件数据区补存（%.1f MB）；按块查：有数据 %llu 段 %.1f MB，兜底 %d 次", (unsigned long long)nfile, nfile * (double)pg / 1048576.0,
                       (unsigned long long)g_ext_n, g_ext_b / 1048576.0, g_ext_fallback);
     if (gfd >= 0 && g_ext_check) LOG("%s即时存档对照：旧方法（整段读回判零）非零页 %llu 个、新方法（按块查）标到其中 %llu 个、漏 %llu 个", g_ext_miss ? "【红】" : "",

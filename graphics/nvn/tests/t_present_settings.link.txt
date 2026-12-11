@@ -181,6 +181,7 @@ hdr runtime/src/native.h
 hdr runtime/src/reloc_class.h
 hdr runtime/src/ro_find.h
 hdr runtime/src/selfsign_certs.inc
+hdr runtime/src/snap_dw.h
 hdr runtime/src/snap_memfile.h
 hdr runtime/src/snapalias.h
 hdr runtime/src/snapfile.h
