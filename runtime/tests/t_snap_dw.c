@@ -7,7 +7,8 @@
 //      期望文件 = 这些字节按序首尾相接（测试里另用一块内存自己拼，不经被测代码），经缓存、直写两种写法各写一份，都与期望逐字节相同、长度相同；
 //      直写那份 begin 之后 direct = 1（Mac / iPhone 的普通文件都支持 F_NOCACHE）
 //   ② 空文件：begin → end 不追加，两种写法文件长度都是 0；只追加 5 字节：长度 5、内容对
-//   ③ 接线：snapshot.c dump_mem 里记录头、数据、结束标记都经 snap_dw_put（不再直接 fwrite 到 f），写完调 snap_dw_end；出错 / 放弃后作废
+//   ③ 接线：snapshot.c dump_mem 里记录头、数据经写盘队列（snap_wq_put，队列里再 snap_dw_put；队列自己的测试见 t_snap_wq.c）、结束标记经 snap_dw_put
+//      （不再直接 fwrite 到 f），写完调 snap_dw_end；出错 / 放弃后作废
 //   ④ 写失败之后不再写、⑤ 作废之后不再写：见各自那段的说明
 //   ⑥ 多核先取回 snap_pretouch：1024 页匿名内存，第 i 页 i%3==0 标「换出、不驻留」且可读，其余页一律不可访问（PROT_NONE）并分别标驻留 / 没碰过 / 驻留+换出。
 //      期望（手算）：[0,1024) 里 3 的倍数 342 个 → 读成 342、试读 342（多试 = 碰了不该碰的页），这 342 页读过之后 mincore 都报驻留（读之前都不报）；
@@ -177,8 +178,8 @@ int main(void) {
              has(body, "snap_prescan(wq, pg, pre_wv, 0, wn, hk && hv, page_zero, page_hash, ps_cls, ps_h, &g_snap_abandoned)") &&
              has(body, "if (pc == 1 || (!pc && page_zero(pp))) continue;") && has(body, "pc == 2 ? ps_h[i - ps_i0] : page_hash(pp)") && has(body, "uint8_t pc = i - ps_i0 < ps_n ? ps_cls[i - ps_i0] : 0;"),
              "⑪ 逐页循环里没接多核先判零（或没查表）");
-          CK(has(body, "snap_dw_put(&dw, &s.a, 8)") && has(body, "snap_dw_put(&dw, &s.n, 8)") && has(body, "snap_dw_put(&dw, &cl, 8)"), "③ 记录头没经 snap_dw_put");
-          CK(has(body, "snap_dw_put(&dw, out[k], cl)") && !has(body, "(const uint8_t *)s.a"), "③ 数据没经 snap_dw_put，或又直接读游戏内存写（压缩时每段经只读别名拷进 out[k]，压不了的也是）");
+          CK(has(body, "snap_wq_start(&wq, &dw,") && has(body, "snap_wq_put(&wq, s.a, s.n, cl, out[k])"), "③ 记录头 / 数据没经写盘队列（队列里经 snap_dw_put 写，见 snap_wq.h）");
+          CK(!has(body, "(const uint8_t *)s.a"), "③ 又直接读游戏内存写（压缩时每段经只读别名拷进 out[k]，压不了的也是）");
           CK(has(body, "snap_dw_put(&dw, &z, 8)") && has(body, "snap_dw_end(&dw)"), "③ 结束标记 / 收尾没经 snap_dw");
           CK(has(body, "if (atomic_load(&g_snap_abandoned)) { e = 1; break; }") && has(body, "if (e) snap_dw_cancel(&dw);"), "③ 出错 / 放弃后没作废写入");
           CK(!has(body, ", f) != 1") && !has(body, ", f) != cl"), "③ dump_mem 里还有直接 fwrite 到 f 的写");
